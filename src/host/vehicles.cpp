@@ -1,0 +1,661 @@
+#include "host/vehicles.h"
+#include "host/log.h"
+
+#include <windows.h>
+
+#include <remix/remix_native_ext.h>
+
+#include "host/remix_assets.h"
+#include "level/materials.h"
+#include "level/vfs.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <deque>
+#include <memory>
+#include <thread>
+#include <variant>
+#include <cstring>
+#include <array>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+
+namespace beampt::vehicles {
+namespace {
+
+// A vehicle's materials, prepared on a worker thread (file reads, texture
+// decoding) and handed to the render thread through `queue`.
+struct Job {
+  std::mutex lock;
+  std::deque<std::variant<assets::TextureData, assets::MaterialData>> queue;
+  std::vector<uint64_t> byMaterialId; // material id -> material hash (0: unknown); valid once done
+  std::atomic<bool> done{false};
+  size_t found = 0, missing = 0;
+};
+
+std::string g_installDir;
+
+// One file system for every vehicle (reads are thread safe), mounted once.
+std::shared_ptr<vfs::FileSystem> fileSystem() {
+  static std::shared_ptr<vfs::FileSystem> fs;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    fs = std::make_shared<vfs::FileSystem>();
+    fs->mountInstall(g_installDir);
+    if (const char *local = std::getenv("LOCALAPPDATA"))
+      fs->mountLoose(std::string(local) + "/BeamNG/BeamNG.drive/current");
+  });
+  return fs;
+}
+
+// The material definitions a model sees: vehicles/common, then its own folder.
+std::shared_ptr<materials::Library> library(const std::string &model) {
+  static std::mutex lock;
+  static std::map<std::string, std::shared_ptr<materials::Library>> byModel;
+  std::lock_guard<std::mutex> g(lock);
+  auto &lib = byModel[model];
+  if (!lib) {
+    lib = std::make_shared<materials::Library>();
+    std::vector<std::string> dirs = {"/vehicles/common/"};
+    if (!model.empty())
+      dirs.push_back(model);
+    lib->load(*fileSystem(), dirs);
+  }
+  return lib;
+}
+
+void prepare(std::shared_ptr<Job> job, int id, std::string model, std::vector<std::string> names, std::array<float, 3> paint) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto fs = fileSystem();
+  auto lib = library(model);
+  assets::Preparer preparer(
+      *fs, *lib,
+      [&](assets::TextureData &&t) {
+        std::lock_guard<std::mutex> g(job->lock);
+        job->queue.emplace_back(std::move(t));
+      },
+      [&](assets::MaterialData &&m) {
+        std::lock_guard<std::mutex> g(job->lock);
+        job->queue.emplace_back(std::move(m));
+      },
+      "vehicles");
+  // Paint variants are per vehicle.
+  const uint64_t salt = assets::fnv(std::to_string(id) + model, 0x5041494E54ull);
+  std::vector<uint64_t> hashes(names.size(), 0);
+  for (size_t i = 0; i < names.size(); ++i) {
+    hashes[i] = preparer.material(names[i], false, salt, paint.data());
+    (hashes[i] ? job->found : job->missing)++;
+  }
+  {
+    std::lock_guard<std::mutex> g(job->lock);
+    job->byMaterialId = std::move(hashes);
+  }
+  job->done = true;
+  log("vehicles: vehicle %d (%s): %zu of %zu materials found, %zu textures, prepared in %.1f s", id, model.c_str(),
+      job->found, job->found + job->missing, preparer.textureCount(),
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// What the bridge received for one vehicle.
+struct Incoming {
+  std::string model;
+  std::vector<std::string> materialNames;
+  float paint[3] = {1, 1, 1};
+  std::shared_ptr<Job> job;
+  std::vector<Primitive> primitives;
+  uint32_t vertexCount = 0, indexCount = 0;
+  std::vector<float> positions, normals, texcoords;
+  std::vector<uint32_t> indices;
+  float position[3] = {};
+  float forward[3] = {0, -1, 0}, up[3] = {0, 0, 1}; // pose when the readback was requested
+  float livePosition[3] = {}, liveForward[3] = {0, -1, 0}, liveUp[3] = {0, 0, 1};
+  bool hasLive = false;
+  uint32_t seq = 0;
+  uint64_t topology = 0;  // bumped when vertex/index counts or primitives change
+  uint64_t geometry = 0;  // bumped per readback
+  bool hasNormals = false;
+};
+
+std::mutex g_lock;
+std::map<int, Incoming> g_incoming;
+uint64_t g_copyFaults = 0;
+
+// Render-thread state.
+struct Surface {
+  uint32_t material;
+  std::vector<uint32_t> remap; // surface vertex -> vehicle vertex
+  std::vector<float> positions, normals;
+};
+struct Live {
+  remixapi_MeshHandle mesh = nullptr;
+  uint64_t topology = 0, geometry = 0, shownGeometry = ~0ull;
+  std::vector<Surface> surfaces;
+  uint64_t instance = 0;   // scene instance (identity across frames: motion vectors)
+  const Job *builtWith = nullptr; // the job whose finished materials the mesh uses (null: placeholder)
+  bool worldSpace = true; // vertices are world positions (else relative to the vehicle position)
+  bool decided = false;
+  float position[3] = {};
+  float forward[3] = {0, -1, 0}, up[3] = {0, 0, 1}; // the shown shape's pose
+  float livePosition[3] = {}, liveForward[3] = {0, -1, 0}, liveUp[3] = {0, 0, 1};
+  bool hasLive = false;
+};
+std::map<int, Live> g_live;
+
+// A vehicle frame's rotation (columns x, y, z): BeamNG vehicles face -Y, Z up.
+void basis(const float f[3], const float u[3], float m[3][3]) {
+  float y[3] = {-f[0], -f[1], -f[2]};
+  float z[3] = {u[0], u[1], u[2]};
+  auto normalize = [](float *a) {
+    const float l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if (l > 1e-6f)
+      for (int i = 0; i < 3; ++i)
+        a[i] /= l;
+  };
+  normalize(y);
+  normalize(z);
+  float x[3] = {y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]};
+  normalize(x);
+  // Re-orthogonalise z.
+  z[0] = x[1] * y[2] - x[2] * y[1];
+  z[1] = x[2] * y[0] - x[0] * y[2];
+  z[2] = x[0] * y[1] - x[1] * y[0];
+  for (int r = 0; r < 3; ++r) {
+    m[r][0] = x[r];
+    m[r][1] = y[r];
+    m[r][2] = z[r];
+  }
+}
+remixapi_MaterialHandle g_paint = nullptr;
+assets::Cache g_cache; // vehicle textures and materials
+uint64_t g_updates = 0, g_rebuilds = 0, g_updateFailures = 0;
+
+// Copies from an address the Lua bridge gave; false on an access fault
+// (a stale address).
+bool copyFrom(uint64_t address, void *dst, size_t bytes) {
+  if (!address)
+    return false;
+  __try {
+    std::memcpy(dst, reinterpret_cast<const void *>(address), bytes);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+template <class Fn> Fn nativeFunction(const char *name) {
+  HMODULE remix = GetModuleHandleW(L"remix.dll");
+  return remix ? reinterpret_cast<Fn>(GetProcAddress(remix, name)) : nullptr;
+}
+
+remixapi_MaterialHandle paint(remixapi_Interface &api) {
+  if (g_paint)
+    return g_paint;
+  remixapi_MaterialInfoOpaqueEXT opaque = {};
+  opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+  opaque.albedoConstant = {0.55f, 0.55f, 0.6f};
+  opaque.opacityConstant = 1;
+  opaque.roughnessConstant = 0.35f;
+  opaque.metallicConstant = 0.3f;
+  opaque.alphaTestType = 7;
+  remixapi_MaterialInfoPbrEXT pbr = {};
+  pbr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_PBR_EXT;
+  pbr.enabled = 1;
+  opaque.pNext = &pbr;
+  remixapi_MaterialInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+  info.pNext = &opaque;
+  info.hash = 0x5645484943ull;
+  info.filterMode = 1;
+  info.wrapModeU = info.wrapModeV = 1;
+  if (api.CreateMaterial(&info, &g_paint) != REMIXAPI_ERROR_CODE_SUCCESS)
+    g_paint = nullptr;
+  return g_paint;
+}
+
+void destroy(remixapi_Interface &api, Live &live) {
+  static const auto remove = nativeFunction<PFN_remixapi_RemoveSceneInstancesEXT>("remixapi_RemoveSceneInstancesEXT");
+  if (live.instance && remove)
+    remove(&live.instance, 1);
+  live.instance = 0;
+  if (live.mesh)
+    api.DestroyMesh(live.mesh);
+  live.mesh = nullptr;
+}
+
+// A mesh with one surface per material, from the vehicle's index ranges.
+bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
+  destroy(api, live);
+  live.surfaces.clear();
+  live.builtWith = in.job && in.job->done ? in.job.get() : nullptr;
+  std::map<uint32_t, std::vector<uint32_t>> trianglesByMaterial; // material -> vehicle vertex indices
+  // Coincident duplicate triangles (BeamNG layers some parts twice; its raster
+  // passes resolve them, the path tracer z-fights): the first copy is kept.
+  static const bool dedup = envFlag("BEAMPT_VEHICLE_DEDUP", true);
+  std::map<uint32_t, std::unordered_map<uint64_t, bool>> seenByMaterial;
+  uint64_t dropped = 0;
+  auto vertexKey = [&](uint32_t v) {
+    const float *p = &in.positions[size_t(std::min(v, in.vertexCount - 1)) * 3];
+    return (uint64_t(int64_t(std::lround(p[0] * 2000)) & 0x1FFFFF) << 42) |
+           (uint64_t(int64_t(std::lround(p[1] * 2000)) & 0x1FFFFF) << 21) |
+           uint64_t(int64_t(std::lround(p[2] * 2000)) & 0x1FFFFF);
+  };
+  for (const auto &p : in.primitives) {
+    const uint64_t end = std::min<uint64_t>(uint64_t(p.start) + p.count, in.indices.size());
+    auto &list = trianglesByMaterial[p.material];
+    auto &seen = seenByMaterial[p.material];
+    for (uint64_t i = p.start; i + 2 < end; i += 3) {
+      if (dedup) {
+        uint64_t k[3] = {vertexKey(in.indices[i]), vertexKey(in.indices[i + 1]), vertexKey(in.indices[i + 2])};
+        std::sort(k, k + 3);
+        const uint64_t key = k[0] * 0x9E3779B97F4A7C15ull ^ (k[1] + 0x632BE59BD9B4E019ull) * 31 ^ k[2];
+        if (!seen.try_emplace(key, true).second) {
+          ++dropped;
+          continue;
+        }
+      }
+      list.insert(list.end(), {in.indices[i], in.indices[i + 1], in.indices[i + 2]});
+    }
+  }
+  if (dropped)
+    log("vehicles: vehicle %d: %llu duplicate triangles dropped", id, static_cast<unsigned long long>(dropped));
+  std::vector<std::vector<remixapi_HardcodedVertex>> vertices;
+  std::vector<std::vector<uint32_t>> indices;
+  for (auto &[material, list] : trianglesByMaterial) {
+    if (list.empty())
+      continue;
+    Surface s;
+    s.material = material;
+    std::unordered_map<uint32_t, uint32_t> local;
+    std::vector<uint32_t> idx;
+    idx.reserve(list.size());
+    for (uint32_t v : list) {
+      if (v >= in.vertexCount)
+        v = 0;
+      auto [it, added] = local.try_emplace(v, uint32_t(s.remap.size()));
+      if (added)
+        s.remap.push_back(v);
+      idx.push_back(it->second);
+    }
+    std::vector<remixapi_HardcodedVertex> verts(s.remap.size());
+    for (size_t k = 0; k < s.remap.size(); ++k) {
+      const uint32_t v = s.remap[k];
+      remixapi_HardcodedVertex &hv = verts[k];
+      hv = {};
+      std::memcpy(hv.position, &in.positions[size_t(v) * 3], sizeof(hv.position));
+      if (in.hasNormals)
+        std::memcpy(hv.normal, &in.normals[size_t(v) * 3], sizeof(hv.normal));
+      else
+        hv.normal[2] = 1;
+      if (in.texcoords.size() >= size_t(in.vertexCount) * 2)
+        std::memcpy(hv.texcoord, &in.texcoords[size_t(v) * 2], sizeof(hv.texcoord));
+      hv.color = 0xFFFFFFFF;
+    }
+    s.positions.resize(s.remap.size() * 3);
+    s.normals.resize(s.remap.size() * 3);
+    live.surfaces.push_back(std::move(s));
+    vertices.push_back(std::move(verts));
+    indices.push_back(std::move(idx));
+  }
+  if (live.surfaces.empty())
+    return false;
+  std::vector<remixapi_MeshInfoSurfaceTriangles> surfaces(live.surfaces.size());
+  for (size_t i = 0; i < surfaces.size(); ++i) {
+    surfaces[i] = {};
+    surfaces[i].vertices_values = vertices[i].data();
+    surfaces[i].vertices_count = vertices[i].size();
+    surfaces[i].indices_values = indices[i].data();
+    surfaces[i].indices_count = indices[i].size();
+    remixapi_MaterialHandle m = nullptr;
+    if (in.job && in.job->done && live.surfaces[i].material < in.job->byMaterialId.size())
+      if (const uint64_t hash = in.job->byMaterialId[live.surfaces[i].material])
+        m = g_cache.material(hash);
+    surfaces[i].material = m ? m : paint(api);
+  }
+  remixapi_MeshInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  info.hash = 0x56454800000000ull ^ (uint64_t(uint32_t(id)) << 16) ^ in.topology;
+  info.surfaces_values = surfaces.data();
+  info.surfaces_count = uint32_t(surfaces.size());
+  if (api.CreateMesh(&info, &live.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    live.mesh = nullptr;
+    log("vehicles: CreateMesh failed for vehicle %d", id);
+    return false;
+  }
+  ++g_rebuilds;
+  if (live.builtWith) {
+    // Coincident triangles across surfaces (same centroid to 1 mm): what z-fights.
+    std::unordered_map<uint64_t, uint32_t> owner;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> overlaps;
+    std::vector<uint32_t> selfDuplicates(live.surfaces.size(), 0);
+    for (size_t i = 0; i < live.surfaces.size(); ++i) {
+      const auto &s = live.surfaces[i];
+      const auto &idx = indices[i];
+      for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+        float c[3] = {};
+        for (int k = 0; k < 3; ++k)
+          for (int a = 0; a < 3; ++a)
+            c[a] += in.positions[size_t(s.remap[idx[t + k]]) * 3 + a] / 3;
+        const uint64_t key = (uint64_t(int64_t(std::lround(c[0] * 1000)) & 0x1FFFFF) << 42) |
+                             (uint64_t(int64_t(std::lround(c[1] * 1000)) & 0x1FFFFF) << 21) |
+                             uint64_t(int64_t(std::lround(c[2] * 1000)) & 0x1FFFFF);
+        auto [it, added] = owner.try_emplace(key, uint32_t(i));
+        if (!added) {
+          if (it->second == i)
+            ++selfDuplicates[i];
+          else
+            ++overlaps[{it->second, uint32_t(i)}];
+        }
+      }
+    }
+    for (const auto &[pair, count] : overlaps)
+      if (count >= 20)
+        log("vehicles:   overlap: surfaces %u (%s) and %u (%s): %u coincident triangles", pair.first,
+            in.materialNames.size() > live.surfaces[pair.first].material ? in.materialNames[live.surfaces[pair.first].material].c_str() : "?",
+            pair.second,
+            in.materialNames.size() > live.surfaces[pair.second].material ? in.materialNames[live.surfaces[pair.second].material].c_str() : "?",
+            count);
+    for (size_t i = 0; i < selfDuplicates.size(); ++i)
+      if (selfDuplicates[i] >= 20)
+        log("vehicles:   surface %zu has %u duplicated triangles within itself", i, selfDuplicates[i]);
+    for (size_t i = 0; i < live.surfaces.size(); ++i) {
+      const uint32_t mid = live.surfaces[i].material;
+      const bool resolved = mid < in.job->byMaterialId.size() && in.job->byMaterialId[mid];
+      log("vehicles:   surface %zu: material %u %s%s, %zu triangles", i, mid,
+          mid < in.materialNames.size() ? in.materialNames[mid].c_str() : "?", resolved ? "" : " (unresolved)",
+          indices[i].size() / 3);
+    }
+  }
+  log("vehicles: vehicle %d (%s): %u vertices, %u indices, %zu primitives, %zu materials -> %zu surfaces", id,
+      in.model.c_str(), in.vertexCount, in.indexCount, in.primitives.size(), in.materialNames.size(),
+      live.surfaces.size());
+  return true;
+}
+
+void updateVertices(remixapi_Interface &api, Live &live, const Incoming &in) {
+  static const auto updateMesh = nativeFunction<PFN_remixapi_UpdateMeshVerticesEXT>("remixapi_UpdateMeshVerticesEXT");
+  if (!updateMesh)
+    return;
+  std::vector<remixapi_MeshVerticesEXT> updates(live.surfaces.size());
+  for (size_t i = 0; i < live.surfaces.size(); ++i) {
+    Surface &s = live.surfaces[i];
+    for (size_t k = 0; k < s.remap.size(); ++k) {
+      std::memcpy(&s.positions[k * 3], &in.positions[size_t(s.remap[k]) * 3], 3 * sizeof(float));
+      if (in.hasNormals)
+        std::memcpy(&s.normals[k * 3], &in.normals[size_t(s.remap[k]) * 3], 3 * sizeof(float));
+    }
+    updates[i] = {uint32_t(i), uint32_t(s.remap.size()), s.positions.data(), in.hasNormals ? s.normals.data() : nullptr,
+                  nullptr};
+  }
+  if (updateMesh(live.mesh, uint32_t(updates.size()), updates.data()) == REMIXAPI_ERROR_CODE_SUCCESS)
+    ++g_updates;
+  else if (++g_updateFailures <= 5)
+    log("vehicles: UpdateMeshVerticesEXT failed");
+}
+
+} // namespace
+
+void setInstallDir(const std::string &dir) { g_installDir = dir; }
+
+void onNames(int id, const std::string &model, std::vector<std::string> names, const float paint[3]) {
+  std::lock_guard<std::mutex> g(g_lock);
+  Incoming &in = g_incoming[id];
+  const bool changed = !in.job || in.model != model || in.materialNames != names ||
+                       std::memcmp(in.paint, paint, sizeof(in.paint)) != 0;
+  in.model = model;
+  in.materialNames = std::move(names);
+  std::memcpy(in.paint, paint, sizeof(in.paint));
+  if (changed) {
+    in.job = std::make_shared<Job>();
+    std::thread(prepare, in.job, id, in.model, in.materialNames, std::array<float, 3>{paint[0], paint[1], paint[2]})
+        .detach();
+  }
+}
+
+void onPrimitives(int id, bool first, const std::vector<Primitive> &primitives) {
+  std::lock_guard<std::mutex> g(g_lock);
+  Incoming &in = g_incoming[id];
+  if (first)
+    in.primitives.clear();
+  in.primitives.insert(in.primitives.end(), primitives.begin(), primitives.end());
+  ++in.topology;
+  static int logged = 0;
+  if (logged++ < 10)
+    log("vehicles: vehicle %d: %zu primitives received (%s chunk)", id, primitives.size(), first ? "first" : "next");
+}
+
+void onGeometry(int id, uint32_t seq, uint32_t vertexCount, uint32_t indexCount, uint64_t positions, uint64_t normals,
+                uint64_t texcoords, uint64_t indices, const float position[3], const float forward[3],
+                const float up[3]) {
+  static int logged = 0;
+  if (logged++ < 5)
+    log("vehicles: vehicle %d geometry %u: %u vertices, %u indices, at %.1f %.1f %.1f", id, seq, vertexCount, indexCount,
+        position[0], position[1], position[2]);
+  if (vertexCount == 0 || indexCount == 0 || vertexCount > 20000000 || indexCount > 60000000)
+    return;
+  std::lock_guard<std::mutex> g(g_lock);
+  Incoming &in = g_incoming[id];
+  const bool newTopology = in.vertexCount != vertexCount || in.indexCount != indexCount || in.indices.empty();
+  in.positions.resize(size_t(vertexCount) * 3);
+  in.normals.resize(size_t(vertexCount) * 3);
+  bool ok = copyFrom(positions, in.positions.data(), in.positions.size() * sizeof(float));
+  in.hasNormals = normals && copyFrom(normals, in.normals.data(), in.normals.size() * sizeof(float));
+  if (ok && newTopology) {
+    in.indices.resize(indexCount);
+    in.texcoords.resize(size_t(vertexCount) * 2);
+    ok = copyFrom(indices, in.indices.data(), in.indices.size() * sizeof(uint32_t));
+    if (!copyFrom(texcoords, in.texcoords.data(), in.texcoords.size() * sizeof(float)))
+      in.texcoords.clear();
+    in.vertexCount = vertexCount;
+    in.indexCount = indexCount;
+    ++in.topology;
+  }
+  if (!ok) {
+    if (++g_copyFaults <= 5)
+      log("vehicles: vehicle %d: reading the Lua arrays faulted", id);
+    in.indices.clear();
+    in.vertexCount = 0;
+    return;
+  }
+  std::memcpy(in.position, position, sizeof(in.position));
+  std::memcpy(in.forward, forward, sizeof(in.forward));
+  std::memcpy(in.up, up, sizeof(in.up));
+  in.seq = seq;
+  ++in.geometry;
+}
+
+void onPose(int id, const float position[3], const float forward[3], const float up[3]) {
+  std::lock_guard<std::mutex> g(g_lock);
+  auto it = g_incoming.find(id);
+  if (it == g_incoming.end())
+    return;
+  std::memcpy(it->second.livePosition, position, sizeof(it->second.livePosition));
+  std::memcpy(it->second.liveForward, forward, sizeof(it->second.liveForward));
+  std::memcpy(it->second.liveUp, up, sizeof(it->second.liveUp));
+  it->second.hasLive = true;
+}
+
+void onRemoved(int id) {
+  std::lock_guard<std::mutex> g(g_lock);
+  g_incoming.erase(id);
+}
+
+void clear() {
+  std::lock_guard<std::mutex> g(g_lock);
+  g_incoming.clear();
+}
+
+void update(remixapi_Interface &api) {
+  std::lock_guard<std::mutex> g(g_lock);
+  // Vehicles gone from the bridge.
+  for (auto it = g_live.begin(); it != g_live.end();) {
+    if (!g_incoming.count(it->first)) {
+      destroy(api, it->second);
+      it = g_live.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // Prepared vehicle textures and materials, a few milliseconds a frame.
+  const auto start = std::chrono::steady_clock::now();
+  for (auto &[id, in] : g_incoming) {
+    if (!in.job)
+      continue;
+    for (;;) {
+      std::variant<assets::TextureData, assets::MaterialData> item;
+      {
+        std::lock_guard<std::mutex> jg(in.job->lock);
+        if (in.job->queue.empty())
+          break;
+        item = std::move(in.job->queue.front());
+        in.job->queue.pop_front();
+      }
+      if (auto *t = std::get_if<assets::TextureData>(&item))
+        g_cache.createTexture(api, *t);
+      else if (auto *m = std::get_if<assets::MaterialData>(&item))
+        g_cache.createMaterial(api, m->hash, m);
+      if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > 4)
+        break;
+    }
+  }
+  for (auto &[id, in] : g_incoming) {
+    if (in.vertexCount == 0 || in.primitives.empty() || in.geometry == 0)
+      continue;
+    Live &live = g_live[id];
+    bool materialsReady = false;
+    if (in.job && in.job->done && live.builtWith != in.job.get()) {
+      std::lock_guard<std::mutex> jg(in.job->lock);
+      materialsReady = in.job->queue.empty();
+    }
+    if (live.topology != in.topology || !live.mesh || materialsReady) {
+      if (!build(api, id, live, in)) {
+        live.topology = in.topology; // do not retry every frame
+        continue;
+      }
+      live.topology = in.topology;
+      live.geometry = in.geometry;
+      if (!live.decided) {
+        // World positions, or relative to the vehicle's position?
+        double c[3] = {};
+        for (uint32_t v = 0; v < in.vertexCount; ++v)
+          for (int k = 0; k < 3; ++k)
+            c[k] += in.positions[size_t(v) * 3 + k];
+        for (double &x : c)
+          x /= in.vertexCount;
+        const double d = std::sqrt((c[0] - in.position[0]) * (c[0] - in.position[0]) +
+                                   (c[1] - in.position[1]) * (c[1] - in.position[1]) +
+                                   (c[2] - in.position[2]) * (c[2] - in.position[2]));
+        live.worldSpace = d < 25;
+        live.decided = true;
+        log("vehicles: vehicle %d centroid (%.1f %.1f %.1f), position (%.1f %.1f %.1f): %s", id, c[0], c[1], c[2],
+            in.position[0], in.position[1], in.position[2],
+            live.worldSpace ? "world-space vertices" : "vertices relative to the vehicle");
+      }
+    } else if (live.geometry != in.geometry) {
+      updateVertices(api, live, in);
+      live.geometry = in.geometry;
+    }
+    if (live.shownGeometry != live.geometry) {
+      // The pose that goes with the shape now shown.
+      live.shownGeometry = live.geometry;
+      std::memcpy(live.position, in.position, sizeof(live.position));
+      std::memcpy(live.forward, in.forward, sizeof(live.forward));
+      std::memcpy(live.up, in.up, sizeof(live.up));
+    }
+    live.hasLive = in.hasLive;
+    std::memcpy(live.livePosition, in.livePosition, sizeof(live.livePosition));
+    std::memcpy(live.liveForward, in.liveForward, sizeof(live.liveForward));
+    std::memcpy(live.liveUp, in.liveUp, sizeof(live.liveUp));
+  }
+  for (auto &[id, live] : g_live) {
+    if (!live.mesh)
+      continue;
+    remixapi_InstanceInfo inst = {};
+    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+    inst.mesh = live.mesh;
+    inst.transform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    static const bool rotate = envFlag("BEAMPT_VEHICLE_ROTATE", false);
+    if (!live.worldSpace && !rotate) {
+      // The GPU mesh is Y up (BeamNG's glTF exporter writes it unconverted):
+      // BeamNG (x, y, z) = (x, -z, y), relative to the vehicle position when
+      // it was read. It is placed at the vehicle's live pose: the rotation
+      // since the readback (live * read^T) and the live position, so the
+      // shape (updated a few times a second, a few frames late) follows the
+      // vehicle every frame.
+      static const float yUp[3][3] = {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}};
+      float rot[3][3];
+      const float *pos = live.position;
+      if (live.hasLive) {
+        float read[3][3], now[3][3], delta[3][3];
+        basis(live.forward, live.up, read);
+        basis(live.liveForward, live.liveUp, now);
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c)
+            delta[r][c] = now[r][0] * read[c][0] + now[r][1] * read[c][1] + now[r][2] * read[c][2];
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c)
+            rot[r][c] = delta[r][0] * yUp[0][c] + delta[r][1] * yUp[1][c] + delta[r][2] * yUp[2][c];
+        pos = live.livePosition;
+      } else {
+        std::memcpy(rot, yUp, sizeof(rot));
+      }
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c)
+          inst.transform.matrix[r][c] = rot[r][c];
+        inst.transform.matrix[r][3] = pos[r];
+      }
+    } else if (!live.worldSpace) {
+      // Experiment: the vehicle's frame (BeamNG vehicles face -Y, Z up; X = Y x Z).
+      const float y[3] = {-live.forward[0], -live.forward[1], -live.forward[2]};
+      const float *z = live.up;
+      const float x[3] = {y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]};
+      for (int r = 0; r < 3; ++r) {
+        inst.transform.matrix[r][0] = x[r];
+        inst.transform.matrix[r][1] = y[r];
+        inst.transform.matrix[r][2] = z[r];
+        inst.transform.matrix[r][3] = live.position[r];
+      }
+    }
+    inst.doubleSided = true;
+    static const auto add = nativeFunction<PFN_remixapi_AddSceneInstancesEXT>("remixapi_AddSceneInstancesEXT");
+    static const auto change = nativeFunction<PFN_remixapi_ChangeSceneInstancesEXT>("remixapi_ChangeSceneInstancesEXT");
+    if (!add || !change) {
+      api.DrawInstance(&inst);
+      continue;
+    }
+    if (!live.instance) {
+      if (add(&inst, 1, &live.instance) != REMIXAPI_ERROR_CODE_SUCCESS)
+        live.instance = 0;
+    } else {
+      remixapi_SceneInstanceChangeEXT c = {};
+      c.instance = live.instance;
+      c.fields = REMIXAPI_SCENE_INSTANCE_TRANSFORM_EXT;
+      c.transform = inst.transform;
+      change(&c, 1);
+    }
+  }
+}
+
+void releaseAll(remixapi_Interface &api) {
+  std::lock_guard<std::mutex> g(g_lock);
+  for (auto &[id, live] : g_live)
+    destroy(api, live);
+  g_live.clear();
+  if (g_paint)
+    api.DestroyMaterial(g_paint);
+  g_paint = nullptr;
+  g_cache.destroyAll(api);
+}
+
+std::string status() {
+  std::lock_guard<std::mutex> g(g_lock);
+  char line[160];
+  std::snprintf(line, sizeof(line), "vehicles: %zu live, %llu rebuilds, %llu vertex updates, %llu copy faults",
+                g_live.size(), static_cast<unsigned long long>(g_rebuilds), static_cast<unsigned long long>(g_updates),
+                static_cast<unsigned long long>(g_copyFaults));
+  return line;
+}
+
+} // namespace beampt::vehicles

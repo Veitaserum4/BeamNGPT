@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_BEAMPT_openremix",
+    "type": "GLOBAL",
+    "library_path": ".\\VkLayer_beampt.dll",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "BeamPT: BeamNG.drive rendered by OpenRemix (takes the game window, drops the game's draws)",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    }
+  }
+}

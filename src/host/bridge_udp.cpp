@@ -1,0 +1,189 @@
+#include "host/bridge_udp.h"
+#include "host/level_world.h"
+#include "host/log.h"
+#include "host/remix_host.h"
+#include "host/vehicles.h"
+
+#include <sstream>
+#include <vector>
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace beampt::bridge {
+namespace {
+
+uint16_t port() {
+  char v[16];
+  if (GetEnvironmentVariableA("BEAMPT_PORT", v, sizeof(v)))
+    if (const int p = std::atoi(v); p > 0 && p < 65536)
+      return uint16_t(p);
+  return 47811;
+}
+
+void handle(char *buf) {
+  static uint64_t cameras = 0;
+  switch (buf[0]) {
+    case 'C': {
+      float p[3], q[4], fov;
+      if (std::sscanf(buf + 1, "%f %f %f %f %f %f %f %f", &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3], &fov) == 8) {
+        host::setCamera(p, q, fov, 0.1f, 20000.0f);
+        if (++cameras == 1)
+          log("bridge: first camera (%.1f %.1f %.1f, fov %.1f)", p[0], p[1], p[2], fov);
+      }
+      break;
+    }
+    case 'V': {
+      float p[3], f[3], u[3], fov;
+      if (std::sscanf(buf + 1, "%f %f %f %f %f %f %f %f %f %f", &p[0], &p[1], &p[2], &f[0], &f[1], &f[2], &u[0], &u[1],
+                      &u[2], &fov) == 10) {
+        host::setCameraAxes(p, f, u, fov, 0.1f, 20000.0f);
+        if (++cameras == 1)
+          log("bridge: first camera (%.1f %.1f %.1f, fov %.1f)", p[0], p[1], p[2], fov);
+      }
+      break;
+    }
+    case 'L': {
+      std::string dir = buf + 1;
+      while (!dir.empty() && (dir.front() == ' '))
+        dir.erase(dir.begin());
+      while (!dir.empty() && (dir.back() == '\n' || dir.back() == '\r' || dir.back() == ' '))
+        dir.pop_back();
+      log("bridge: level %s", dir.c_str());
+      world::requestLoad(dir);
+      break;
+    }
+    case 'U':
+      log("bridge: level ended");
+      world::requestLoad("");
+      vehicles::clear();
+      break;
+    case 'N': { // N id model|material|material...
+      int id = 0;
+      int used = 0;
+      if (std::sscanf(buf + 1, "%d %n", &id, &used) < 1)
+        break;
+      std::vector<std::string> fields;
+      std::string rest = buf + 1 + used, field;
+      std::stringstream ss(rest);
+      while (std::getline(ss, field, '|'))
+        fields.push_back(field);
+      const std::string model = fields.empty() ? std::string() : fields.front();
+      if (!fields.empty())
+        fields.erase(fields.begin());
+      float paint[3] = {1, 1, 1};
+      if (!fields.empty()) {
+        std::sscanf(fields.front().c_str(), "%f %f %f", &paint[0], &paint[1], &paint[2]);
+        fields.erase(fields.begin());
+      }
+      log("bridge: vehicle %d (%s): %zu materials, paint %.2f %.2f %.2f", id, model.c_str(), fields.size(), paint[0],
+          paint[1], paint[2]);
+      vehicles::onNames(id, model, std::move(fields), paint);
+      break;
+    }
+    case 'P': { // P id first start count material ...
+      std::istringstream ss(buf + 1);
+      int id = 0, first = 0;
+      ss >> id >> first;
+      std::vector<vehicles::Primitive> prims;
+      vehicles::Primitive p;
+      while (ss >> p.start >> p.count >> p.material)
+        prims.push_back(p);
+      vehicles::onPrimitives(id, first != 0, prims);
+      break;
+    }
+    case 'G': { // G id seq vertices indices positions normals texcoords indices x y z (addresses in hex)
+      int id = 0;
+      unsigned seq = 0, nv = 0, ni = 0;
+      unsigned long long pos = 0, nrm = 0, uv = 0, idx = 0;
+      float p[3] = {}, f[3] = {0, -1, 0}, u[3] = {0, 0, 1};
+      // Addresses are hexadecimal (no 0x); then position, forward, up.
+      if (std::sscanf(buf + 1, "%d %u %u %u %llx %llx %llx %llx %f %f %f %f %f %f %f %f %f", &id, &seq, &nv, &ni, &pos,
+                      &nrm, &uv, &idx, &p[0], &p[1], &p[2], &f[0], &f[1], &f[2], &u[0], &u[1], &u[2]) >= 11)
+        vehicles::onGeometry(id, seq, nv, ni, pos, nrm, uv, idx, p, f, u);
+      break;
+    }
+    case 'D':
+      log("lua: %s", buf + 2);
+      break;
+    case 'T': { // T id x y z fx fy fz ux uy uz: a vehicle's live pose
+      int id = 0;
+      float p[3], f[3], u[3];
+      if (std::sscanf(buf + 1, "%d %f %f %f %f %f %f %f %f %f", &id, &p[0], &p[1], &p[2], &f[0], &f[1], &f[2], &u[0], &u[1],
+                      &u[2]) == 10)
+        vehicles::onPose(id, p, f, u);
+      break;
+    }
+    case 'X': {
+      int id = 0;
+      if (std::sscanf(buf + 1, "%d", &id) == 1) {
+        log("bridge: vehicle %d removed", id);
+        vehicles::onRemoved(id);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void receive() {
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    log("bridge: WSAStartup failed");
+    return;
+  }
+  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  // Vehicle primitive lists arrive as bursts of datagrams.
+  int receiveBuffer = 8 << 20;
+  setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receiveBuffer), sizeof(receiveBuffer));
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (s == INVALID_SOCKET || bind(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    log("bridge: cannot bind 127.0.0.1:%u (error %d)", unsigned(port()), WSAGetLastError());
+    return;
+  }
+  log("bridge: listening on 127.0.0.1:%u", unsigned(port()));
+  static char packet[65536];
+  for (;;) {
+    const int n = recv(s, packet, sizeof(packet) - 1, 0);
+    if (n <= 0)
+      continue;
+    packet[n] = 0;
+    if (packet[0] == 'F') {
+      // A frame: the camera and the vehicle poses, one per line, applied as one.
+      std::lock_guard<std::mutex> frame(host::frameLock());
+      char *line = packet + 1;
+      while (line && *line) {
+        while (*line == '\n')
+          ++line;
+        char *next = std::strchr(line, '\n');
+        if (next)
+          *next++ = 0;
+        if (*line)
+          handle(line);
+        line = next;
+      }
+      continue;
+    }
+    handle(packet);
+  }
+}
+
+} // namespace
+
+void start() {
+  static std::once_flag once;
+  std::call_once(once, [] { std::thread(receive).detach(); });
+}
+
+} // namespace beampt::bridge

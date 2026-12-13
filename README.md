@@ -1,0 +1,71 @@
+# BeamPT
+
+BeamNG.drive rendered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix), in the
+manner of SourcePT. Phase 1: the game runs on its Vulkan renderer (`-gfx vk`) with the game's own
+rendering switched off, and the current level is read from its files and path traced.
+
+## How it works
+
+- **`src/layer`**: `VK_LAYER_BEAMPT_openremix`, an explicit Vulkan layer.
+  - It moves each game surface onto its own hidden window, so the game window's swapchain belongs
+    to OpenRemix.
+  - It drops every draw and dispatch the game records, unless `BEAMPT_GAME_DRAWS=1` is set.
+  - It runs an OpenRemix frame after each game present.
+  - OpenRemix's own Vulkan instance ("Remix Shell") passes through untouched.
+- **`src/level`**: the level reader. It is CPU only, the counterpart of SourcePT's `bsp_world`. It
+  covers:
+  - the zip/loose virtual file system, including `.link` redirects;
+  - `items.level.json` trees, with prefabs in both `.prefab.json` and TorqueScript form;
+  - `.ter` terrain heightmaps (versions 7 to 9);
+  - COLLADA shapes at their highest detail;
+  - `*.materials.json`, with DDS (BC1 to BC7) and PNG/JPG textures.
+- **`src/host`**: the OpenRemix side.
+  - It starts the runtime on the game window, and restarts it if that window is destroyed.
+  - `level_world` reads the level on a worker thread. The render thread then creates textures,
+    materials, meshes and scene instances within a per-frame budget.
+- **`src/layer/ui_capture`**: the game UI. CEF paints into linear-tiled BGRA images that the CPU writes,
+  and BeamNG copies the dirty rectangles into its UI image. The layer reads those rectangles from the
+  mapped source images and the host composites the result with OpenRemix's UI draw list (premultiplied
+  alpha). `BEAMPT_UI=0` turns this off and `BEAMPT_TRACE_UI=1` logs image traffic.
+- **`mod/beampt`**: the GE Lua bridge. BeamNG sandboxes LuaJIT's FFI, so the bridge sends UDP
+  datagrams to `127.0.0.1:47811`: the camera every frame, plus level start and end. The protocol is
+  in `src/host/bridge_udp.h`.
+
+## Build, deploy, run
+
+```
+scripts\build.cmd                         # meson + VS clang-cl into _work\build
+_work\build\level_tests.exe "<BeamNG dir>"  # parser tests against the installed levels
+_work\build\beampt_dump.exe "<BeamNG dir>" gridmap_v2 _work\reports\gridmap_v2.obj
+powershell scripts\deploy.ps1             # layer + OpenRemix runtime -> _work\dist, Lua mod -> user folder
+powershell scripts\launch.ps1 -level gridmap_v2
+```
+
+`deploy.ps1 -Runtime` packages the current OpenRemix build (`scripts/package_runtime.py`, which runs
+OpenRemix's own packager) into `_work/dist/openremix`. `-RuntimeDir` uses another runtime folder and
+`-RemixDll` drops a newer `remix.dll` into it. The log is written to
+`_work/dist/beampt.log`.
+
+Environment switches:
+
+| Variable | Effect |
+| --- | --- |
+| `BEAMPT_GAME_DRAWS=1` | Keep the game's own draws. |
+| `BEAMPT_NORMAL_GL=1` | Read normal maps as OpenGL (green up) rather than DirectX. |
+| `BEAMPT_LOAD_BUDGET_MS` | Per-frame time spent creating Remix resources. The default is 6. |
+| `BEAMPT_PORT` | The bridge's UDP port. The default is 47811. |
+| `BEAMPT_TEST_LEVEL` + `BEAMPT_GAME_DIR` | Load a level in any Vulkan app (smoke test with `vkcube`). |
+
+Play in windowed or borderless mode.
+
+## Not yet
+
+- Vehicles are not drawn while the game's draws are dropped.
+- The level reader does not cover:
+  - DecalRoad and MeshRoad splines;
+  - forest items;
+  - decals;
+  - water;
+  - level lights;
+  - terrain layer blending (one material per terrain chunk for now);
+  - the `.cdae` body format (only the sibling `.dae` is read).

@@ -1,0 +1,7 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+ninja: Entering directory `C:/Users/Jacob/Desktop/beamngpt/BeamPT/_work/build'
+[1/2] Compiling C++ object VkLayer_beampt.dll.p/src_host_vehicles.cpp.obj
+[2/2] Linking target VkLayer_beampt.dll
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: "C:\Program Files\Meson\ninja.EXE" -C C:/Users/Jacob/Desktop/beamngpt/BeamPT/_work/build

@@ -1,0 +1,8 @@
+option('openremix_include', type: 'string', value: '',
+       description: 'Path to <openremix>/public/include (headers are not vendored)')
+option('vulkan_include', type: 'string', value: '',
+       description: 'Vulkan SDK include directory with vulkan/vk_layer.h (default: $VULKAN_SDK/Include)')
+option('beamng_dir', type: 'string', value: 'C:/Program Files (x86)/Steam/steamapps/common/BeamNG.drive',
+       description: 'BeamNG.drive install used by the level parser tests')
+option('sdl_include', type: 'string', value: '',
+       description: 'SDL3 include directory (default: <openremix>/subprojects/SDL3-3.4.14/include)')
