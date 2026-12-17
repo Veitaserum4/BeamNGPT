@@ -36,6 +36,11 @@ jobs:
           ref: v1.4.309
           path: _deps/vulkan-headers
 
+      # Meson refuses absolute include paths inside the source tree, and
+      # checkout only writes inside the workspace: move them out.
+      - name: Move the headers out of the source tree
+        run: Move-Item _deps "${{ runner.temp }}/deps"
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -50,8 +55,8 @@ jobs:
       - name: Configure
         run: >
           meson setup _work/build --backend=ninja
-          "-Dopenremix_include=${{ github.workspace }}/_deps/openremix/public/include"
-          "-Dvulkan_include=${{ github.workspace }}/_deps/vulkan-headers/include"
+          "-Dopenremix_include=${{ runner.temp }}/deps/openremix/public/include"
+          "-Dvulkan_include=${{ runner.temp }}/deps/vulkan-headers/include"
 
       - name: Build
         run: meson compile -C _work/build
