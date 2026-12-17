@@ -1,6 +1,7 @@
 #include "host/level_world.h"
 #include "host/log.h"
 #include "host/remix_assets.h"
+#include "host/sky.h"
 
 #include <windows.h>
 
@@ -576,8 +577,9 @@ void update(remixapi_Interface &api, double budgetMs) {
     if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs)
       break;
   }
-  // Lights are drawn every frame.
-  if (g_live.sunLight)
+  // Lights are drawn every frame; the NUMOS sky, while it renders, lights the
+  // scene with its own sun or moon.
+  if (g_live.sunLight && !sky::rendering())
     api.DrawLightInstance(g_live.sunLight);
   g_liveTextures = g_live.cache.textureCount();
   g_liveMaterials = g_live.cache.materialCount();

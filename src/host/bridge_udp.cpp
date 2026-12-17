@@ -2,6 +2,7 @@
 #include "host/level_world.h"
 #include "host/log.h"
 #include "host/remix_host.h"
+#include "host/sky.h"
 #include "host/vehicles.h"
 
 #include <sstream>
@@ -110,6 +111,12 @@ void handle(char *buf) {
         vehicles::onGeometry(id, seq, nv, ni, pos, nrm, uv, idx, p, f, u);
       break;
     }
+    case 'S': // the sun and moon, every frame
+      sky::onSky(buf);
+      break;
+    case 'W': // the weather, a few times a second
+      sky::onWeather(buf);
+      break;
     case 'D':
       log("lua: %s", buf + 2);
       break;

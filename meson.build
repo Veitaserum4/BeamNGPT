@@ -41,7 +41,7 @@ if remix_inc != ''
   endif
   shared_library('VkLayer_beampt',
     'src/layer/vk_layer.cpp', 'src/layer/ui_capture.cpp', 'src/host/remix_host.cpp', 'src/host/level_world.cpp', 'src/host/log.cpp',
-    'src/host/exports.cpp', 'src/host/remix_ui.cpp', 'src/host/bridge_udp.cpp', 'src/host/vehicles.cpp', 'src/host/remix_assets.cpp', 'src/host/texture_bake.cpp',
+    'src/host/exports.cpp', 'src/host/remix_ui.cpp', 'src/host/bridge_udp.cpp', 'src/host/vehicles.cpp', 'src/host/remix_assets.cpp', 'src/host/texture_bake.cpp', 'src/host/sky.cpp',
     include_directories: [src_inc, include_directories(remix_inc, vk_inc, sdl_inc)],
     dependencies: [level_dep, cpp.find_library('user32'), cpp.find_library('ws2_32')],
     vs_module_defs: 'src/layer/exports.def',

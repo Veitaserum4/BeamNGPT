@@ -2,6 +2,7 @@
 #include "host/level_world.h"
 #include "host/log.h"
 #include "host/remix_ui.h"
+#include "host/sky.h"
 #include "host/vehicles.h"
 #include "layer/ui_capture.h"
 
@@ -104,6 +105,7 @@ bool start() {
     return false;
   }
   remix_ui::install(window, &g_api, gameProc);
+  sky::start(g_api);
   if (char v[8]; GetEnvironmentVariableA("BEAMPT_GPU_TIMERS", v, sizeof(v)) && v[0] == '1' && g_api.SetConfigVariable)
     g_api.SetConfigVariable("rtx.native.gpuPassTimers", "1");
   g_startedWindow = window;
@@ -331,6 +333,7 @@ void onGamePresent() {
     return GetEnvironmentVariableA("BEAMPT_LOAD_BUDGET_MS", v, sizeof(v)) ? std::atof(v) : 6.0;
   }();
   pollPanelHotkey();
+  sky::update();
   world::update(g_api, budget);
   {
     // Vehicle poses and the camera of one game frame (see frameLock).
@@ -357,7 +360,7 @@ void onGamePresent() {
       std::lock_guard<std::mutex> guard(g_cameraLock);
       cam = g_camera;
     }
-    const std::string world = world::status() + " | " + vehicles::status();
+    const std::string world = world::status() + " | " + vehicles::status() + " | " + sky::status();
     log("host: frame %llu, camera updates %llu at (%.1f %.1f %.1f) fwd (%.2f %.2f %.2f) fov %.1f; %s",
         static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(cam.updates), cam.position[0],
         cam.position[1], cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2], cam.fovY, world.c_str());

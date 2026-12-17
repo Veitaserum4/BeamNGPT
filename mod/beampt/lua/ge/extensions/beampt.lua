@@ -260,6 +260,63 @@ local function updateVehicles(cx, cy, cz)
   end
 end
 
+-- The sky: BeamNG's sun and moon (ScatterSky, which core_celestial or the
+-- TimeOfDay object positions) and its weather (core_environment), for the
+-- NUMOS sky.
+local skyId
+local function scatterSky()
+  if skyId then
+    local obj = scenetree.findObjectById(skyId)
+    if obj then return obj end
+    skyId = nil
+  end
+  local names = scenetree.findClassObjects('ScatterSky')
+  local obj = names and names[1] and scenetree.findObject(names[1])
+  if obj then skyId = obj:getID() end
+  return obj
+end
+
+local monthStart = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334}
+local function skyLine()
+  local sky = scatterSky()
+  if not sky then return nil end
+  local sunAz, sunEl = tonumber(sky.azimuth), tonumber(sky.elevation)
+  if not sunAz or not sunEl then return nil end
+  local moonAz, moonEl = tonumber(sky.moonAzimuth) or 0, tonumber(sky.moonElevation) or -90
+  local hours, day = 12, 0
+  local tod = core_environment and core_environment.getTimeOfDay and core_environment.getTimeOfDay()
+  if tod and tod.time then
+    -- time 0 is 12:00 on BeamNG's clock.
+    hours = ((tod.time + 0.5) % 1) * 24
+    local month, d = tonumber(tod.month), tonumber(tod.day)
+    if month and d and month >= 1 and month <= 12 then day = monthStart[month] + d end
+  end
+  return format('S %.4f %.4f %.4f %.4f %.4f %.5f %d', sunAz, sunEl, moonAz, moonEl,
+    tonumber(sky.moonIllumination) or 0.5, hours, day)
+end
+
+local function number(fn)
+  if not core_environment or not core_environment[fn] then return -1 end
+  local ok, v = pcall(core_environment[fn])
+  return ok and tonumber(v) or -1
+end
+
+local lastWeather = -math.huge
+local function sendWeather()
+  local now = os.clock()
+  if now - lastWeather < 0.5 then return end
+  lastWeather = now
+  local wx, wy = 0, 0
+  if core_environment and core_environment.getCloudWindDirection then
+    local ok, dir = pcall(core_environment.getCloudWindDirection)
+    if ok and dir then wx, wy = dir.x or 0, dir.y or 0 end
+  end
+  local drops = number('getPrecipitation')
+  udp:send(format('W %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.8f %.2f %.1f', number('getCloudCover'),
+    number('getCloudAltitudeKm'), number('getCloudCirrusCoverage'), number('getCloudCirrusAltitudeKm'),
+    number('getWindSpeed'), wx, wy, number('getFogDensity'), number('getFogAtmosphereHeight'), math.max(drops, 0)))
+end
+
 local function onPreRender()
   if not udp or not core_camera then return end
   local ok, x, y, z = pcall(core_camera.getPositionXYZ)
@@ -280,7 +337,19 @@ local function onPreRender()
   -- frame pair one frame's camera with another's vehicle: jitter).
   local camera = format('V %.4f %.4f %.4f %.6f %.6f %.6f %.6f %.6f %.6f %.3f', x, y, z, fx, fy, fz, up.x, up.y, up.z,
     core_camera.getFovDeg() or 60)
+  local okSky, sky = pcall(skyLine)
+  if okSky and sky then
+    camera = camera .. '\n' .. sky
+  elseif not okSky and not M.skyError then
+    M.skyError = true
+    diag('sky error: ' .. tostring(sky))
+  end
   udp:send('F\n' .. camera .. (#M.framePoses > 0 and ('\n' .. table.concat(M.framePoses, '\n')) or ''))
+  local okWeather, err3 = pcall(sendWeather)
+  if not okWeather and not M.weatherError then
+    M.weatherError = true
+    diag('weather error: ' .. tostring(err3))
+  end
   for i = 1, #M.frameGeometry do
     udp:send(M.frameGeometry[i])
   end
