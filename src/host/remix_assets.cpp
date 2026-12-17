@@ -107,13 +107,18 @@ float strengthAt(const float strength[2], const float distances[4], const float 
 }
 
 // The camera distance at which a texel of `metresPerTexel` covers about one
-// pixel (BEAMPT_TERRAIN_FOOTPRINT radians a pixel; default: 65 degrees over
-// 1080 rows), as the path tracer picks the mip of a texture at that distance.
+// pixel, as the path tracer picks the mip of a texture at that distance
+// (BEAMPT_TERRAIN_FOOTPRINT radians a pixel). The tracer's footprint grows as
+// 1 / cos of the view's angle to the ground, and ground seen from a car is
+// seen at a grazing angle: at 15 degrees above it, 4 times as large, so a
+// distance estimate from the pixel alone (65 degrees over 960 rows, 0.00118)
+// faded the detail out 4 times too near (the sand at 10 m lost its ripples).
+// The default allows for that angle: 0.00118 / 4.
 float distanceForTexel(float metresPerTexel) {
   static const float footprint = [] {
     const char *v = std::getenv("BEAMPT_TERRAIN_FOOTPRINT");
-    const float f = v ? float(std::atof(v)) : 0.00118f;
-    return f > 0 ? f : 0.00118f;
+    const float f = v ? float(std::atof(v)) : 0.0003f;
+    return f > 0 ? f : 0.0003f;
   }();
   return metresPerTexel / footprint;
 }
@@ -324,6 +329,39 @@ std::vector<TerrainLayer> Preparer::terrainLayers(const terrain::HeightField &fi
         }
         out[3] = 255;
       });
+      // BeamNG's ambient occlusion (its detail AO: sand's dimples, the gaps
+      // between stones) darkens the light the colour returns. Remix has no
+      // occlusion map, so a share of it (BEAMPT_TERRAIN_AO, default 0.5, of
+      // BeamNG's sum base + (detail x 2 - 1) x strength, the base taken as 1)
+      // goes into the colour, fading with distance as the detail does.
+      static const float aoShare = [] {
+        const char *v = std::getenv("BEAMPT_TERRAIN_AO");
+        return v ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : 0.5f;
+      }();
+      const auto &aoMap = m->terrainAo;
+      if (const auto *ao = aoShare > 0 ? chain(aoMap.detail) : nullptr) {
+        for (auto &level : mips) {
+          const float metresPerTexel = uvSize / float(level.width);
+          const float f = strengthAt(aoMap.detailStrength, m->detailDistances, m->detailDistAtten,
+                                     distanceForTexel(metresPerTexel), std::min(250.0f, m->detailDistances[3]));
+          if (f <= 0)
+            continue;
+          // The AO map's mip of about this level's texel size (its repeat may differ).
+          const float aoSize = aoMap.detailSize > 0 ? aoMap.detailSize : uvSize;
+          const bake::Level &aoLevel = bake::levelFor(*ao, float((*ao)[0].width) / aoSize, float(level.width) / uvSize);
+          for (uint32_t y = 0; y < level.height; ++y)
+            for (uint32_t x = 0; x < level.width; ++x) {
+              float a[4];
+              const float u = (x + 0.5f) / level.width * uvSize / aoSize, v = (y + 0.5f) / level.height * uvSize / aoSize;
+              bake::sampleBilinear(aoLevel, u, v, a);
+              const float occlusion = std::clamp(1 + (a[0] * 2 - 1) * f, 0.0f, 1.0f);
+              const float factor = 1 - aoShare * (1 - occlusion);
+              uint8_t *out = &level.data[(size_t(y) * level.width + x) * 4];
+              for (int ch = 0; ch < 3; ++ch)
+                out[ch] = linearToSrgb8(linear[out[ch]] * factor);
+            }
+        }
+      }
       item.albedo = emit(salt ^ 0xA1BED0, bake::encode(mips, materials::Format::BC1_SRGB));
     } else {
       for (int ch = 0; ch < 3; ++ch)
@@ -422,6 +460,117 @@ uint64_t Preparer::material(const std::string &name, bool terrain, uint64_t salt
   item.roughness = texture(m->roughness, false);
   item.metallic = texture(m->metallic, false);
   item.emissive = texture(m->emissive, true);
+  m_onMaterial(std::move(item));
+  return hash;
+}
+
+uint64_t Preparer::water(const scene::Water &w, float &metresPerUv, WaterMedium &medium) {
+  // Its ripples: the finest layer is the base the mesh coordinates repeat;
+  // the other two scroll at their own rates over Remix's two derived layers.
+  int order[3] = {0, 1, 2};
+  auto area = [&](int i) { return std::max(w.ripples[i].scale[0], w.ripples[i].scale[1]); };
+  std::sort(order, order + 3, [&](int a, int b) { return area(a) < area(b); });
+  metresPerUv = std::max(0.25f, area(order[0]));
+  float color[3];
+  for (int i = 0; i < 3; ++i)
+    color[i] = srgbToLinear(w.baseColor[i]);
+  // BeamNG's depth gradient multiplies the colour; its deep end is the body's.
+  float ramp[3] = {1, 1, 1};
+  if (!w.depthGradientTex.empty()) {
+    std::vector<uint8_t> bytes;
+    materials::Image image, rgba;
+    if (m_fs.read(w.depthGradientTex, bytes) && materials::decode(bytes, w.depthGradientTex, true, image) &&
+        materials::toRgba8(image, rgba) && rgba.width > 0) {
+      const uint8_t *texel = rgba.data.data() + 4 * size_t(rgba.width - 1);
+      for (int i = 0; i < 3; ++i)
+        ramp[i] = srgbToLinear(texel[i] / 255.0f);
+    }
+  }
+  static const float colorScale = [] {
+    const char *v = std::getenv("BEAMPT_WATER_COLOR_SCALE");
+    return v ? float(std::atof(v)) : 1.0f;
+  }();
+  // Torque's water fog: 1 - exp(-density x (depth - offset)); a linear fade
+  // to the colour at offset + 2.5 / density keeps about the same look.
+  const float density = std::max(w.fogDensity, 1e-3f);
+  const float fogStart = w.fogDensityOffset, fogEnd = std::max(fogStart + 2.5f / density, fogStart + 0.1f);
+  char key[256];
+  std::snprintf(key, sizeof(key), "water#%s#%s#%.3f %.3f %.3f#%.3f %.3f#%.3f#%.3f", w.rippleTex.c_str(),
+                w.depthGradientTex.c_str(), w.baseColor[0], w.baseColor[1], w.baseColor[2], fogStart, fogEnd,
+                metresPerUv, w.rippleMagnitude);
+  const uint64_t hash = fnv(key, 0x574154ull);
+  for (int i = 0; i < 3; ++i)
+    medium.color[i] = std::clamp(color[i] * ramp[i] * colorScale, 0.0f, 1.0f);
+  if (w.hasUnderwaterColor)
+    for (int i = 0; i < 3; ++i)
+      medium.color[i] = std::clamp(srgbToLinear(w.underwaterColor[i]) * ramp[i] * colorScale, 0.0f, 1.0f);
+  medium.fogEnd = fogEnd;
+  if (m_materials.count(hash))
+    return hash;
+  m_materials.insert(hash);
+  MaterialData item;
+  item.hash = hash;
+  item.material.name = w.name.empty() ? "water" : w.name;
+  // The ripple map at BeamNG's strength: its layers' mean magnitude times
+  // overallRippleMagnitude scales the normals' slope (BEAMPT_RIPPLE_SCALE
+  // multiplies it).
+  static const float rippleScale = [] {
+    const char *v = std::getenv("BEAMPT_RIPPLE_SCALE");
+    return v ? std::max(0.0f, float(std::atof(v))) : 1.0f;
+  }();
+  const float slope = std::clamp(
+      w.rippleMagnitude * (w.ripples[0].magnitude + w.ripples[1].magnitude + w.ripples[2].magnitude) / 3 * rippleScale,
+      0.0f, 1.0f);
+  {
+    std::vector<uint8_t> bytes;
+    materials::Image decoded, rgba;
+    if (m_fs.read(w.rippleTex, bytes) && materials::decode(bytes, w.rippleTex, false, decoded) &&
+        materials::toRgba8(decoded, rgba) && rgba.width && rgba.height) {
+      bake::Level level;
+      level.width = rgba.width;
+      level.height = rgba.height;
+      rgba.data.resize(size_t(rgba.width) * rgba.height * 4);
+      level.data = std::move(rgba.data);
+      auto mips = bake::mipChain(std::move(level), false);
+      for (auto &l : mips)
+        for (size_t i = 0; i < l.data.size(); i += 4) {
+          const float x = (l.data[i] / 255.0f * 2 - 1) * slope, y = (l.data[i + 1] / 255.0f * 2 - 1) * slope;
+          const float z = std::sqrt(std::max(0.0f, 1 - x * x - y * y));
+          const float len = std::max(std::sqrt(x * x + y * y + z * z), 1e-6f);
+          l.data[i] = unorm8(x / len * 0.5f + 0.5f);
+          l.data[i + 1] = unorm8(y / len * 0.5f + 0.5f);
+          l.data[i + 2] = unorm8(z / len * 0.5f + 0.5f);
+          l.data[i + 3] = 255;
+        }
+      const uint64_t textureHash = fnv(w.rippleTex, 0x5249504Cull ^ uint64_t(slope * 1000));
+      if (!m_textures.count(textureHash)) {
+        m_textures.insert(textureHash);
+        TextureData t;
+        t.hash = textureHash;
+        t.image = bake::pack(mips, materials::Format::RGBA8);
+        m_onTexture(std::move(t));
+      }
+      item.normal = textureHash;
+    } else {
+      item.normal = texture(w.rippleTex, false);
+    }
+  }
+  item.water.enabled = true;
+  for (int i = 0; i < 3; ++i)
+    item.water.color[i] = std::clamp(color[i] * ramp[i] * colorScale, 0.0f, 1.0f);
+  item.water.fogStart = fogStart;
+  item.water.fogEnd = fogEnd;
+  for (int l = 0; l < 3; ++l) {
+    const auto &r = w.ripples[order[l]];
+    const float length = std::max(std::hypot(r.direction[0], r.direction[1]), 1e-6f);
+    item.water.scroll[l][0] = r.direction[0] / length * r.speed;
+    item.water.scroll[l][1] = r.direction[1] / length * r.speed;
+  }
+  log("%s: water %s: colour %.3f %.3f %.3f (base %.2f %.2f %.2f, gradient %.2f %.2f %.2f), fog %.1f to %.1f m, "
+      "ripples every %.1f m (%s, slope %.2f)",
+      m_tag, item.material.name.c_str(), item.water.color[0], item.water.color[1], item.water.color[2],
+      w.baseColor[0], w.baseColor[1], w.baseColor[2], ramp[0], ramp[1], ramp[2], fogStart, fogEnd, metresPerUv,
+      item.normal ? "normal map" : "no normal map", slope);
   m_onMaterial(std::move(item));
   return hash;
 }
@@ -539,6 +688,42 @@ remixapi_MaterialHandle Cache::createMaterial(remixapi_Interface &api, uint64_t 
   }
   opaque.pNext = &pbr;
   info.pNext = &opaque;
+  // Water: a translucent body (SourcePT's water).
+  remixapi_MaterialNormalEncodingEXT waterEncoding = {};
+  remixapi_MaterialNormalScrollEXT scroll = {};
+  remixapi_MaterialTranslucentFogEXT fade = {};
+  remixapi_MaterialInfoTranslucentEXT translucent = {};
+  if (item && item->water.enabled) {
+    const auto &w = item->water;
+    const void *next = nullptr;
+    if (has(item->normal)) {
+      waterEncoding.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_NORMAL_ENCODING_EXT;
+      waterEncoding.encoding = 5; // tangent DX, three scrolled layers
+      scroll.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_NORMAL_SCROLL_EXT;
+      scroll.pNext = &waterEncoding;
+      scroll.layers = 3;
+      std::memcpy(scroll.base, w.scroll[0], sizeof(scroll.base));
+      std::memcpy(scroll.layer1, w.scroll[1], sizeof(scroll.layer1));
+      std::memcpy(scroll.layer2, w.scroll[2], sizeof(scroll.layer2));
+      next = &scroll;
+      info.normalTexture = normal.text;
+    } else {
+      info.normalTexture = nullptr;
+    }
+    fade.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_TRANSLUCENT_FOG_EXT;
+    fade.pNext = next;
+    fade.fogStart = w.fogStart;
+    fade.fogEnd = w.fogEnd;
+    fade.refractTint = {1, 1, 1};
+    translucent.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT;
+    translucent.pNext = &fade;
+    translucent.refractiveIndex = 1.333f;
+    translucent.transmittanceColor = {w.color[0], w.color[1], w.color[2]};
+    translucent.transmittanceMeasurementDistance = w.fogEnd;
+    info.pNext = &translucent;
+    info.albedoTexture = nullptr;
+    info.emissiveTexture = nullptr;
+  }
   remixapi_MaterialHandle handle = nullptr;
   if (api.CreateMaterial(&info, &handle) != REMIXAPI_ERROR_CODE_SUCCESS) {
     log("assets: CreateMaterial failed (%s)", item ? item->material.name.c_str() : "fallback");

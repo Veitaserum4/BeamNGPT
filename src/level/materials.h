@@ -39,7 +39,7 @@ struct Material {
     float baseSize = 0, macroSize = 60, detailSize = 2;
     float macroStrength[2] = {0, 0}, detailStrength[2] = {0, 0};
   };
-  TerrainMap terrainColor, terrainNormal, terrainRoughness, terrainHeight;
+  TerrainMap terrainColor, terrainNormal, terrainRoughness, terrainHeight, terrainAo;
   float detailDistances[4] = {0, 0, 50, 100}, macroDistances[4] = {0, 10, 100, 1000};
   float detailDistAtten[2] = {0, 0}, macroDistAtten[2] = {0, 0};
 };

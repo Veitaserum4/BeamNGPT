@@ -43,6 +43,22 @@ struct MaterialData {
   // layers below it): the mask at the mesh's coordinates times blendMaskScale.
   uint64_t blendMask = 0;
   float blendMaskScale = 1;
+  // Water: a translucent body (refractive index 1.333) whose depth fades to
+  // its colour between fogStart and fogEnd metres, as BeamNG's water fog;
+  // `normal` its ripples, scrolling (remixapi_MaterialNormalScrollEXT) at
+  // these rates in the mesh's coordinates.
+  struct Water {
+    bool enabled = false;
+    float color[3] = {0.05f, 0.15f, 0.2f}; // linear
+    float fogStart = 0, fogEnd = 10;
+    float scroll[3][2] = {};
+  } water;
+};
+
+// A body of water's look for the camera inside it (remixapi_CameraMediumEXT).
+struct WaterMedium {
+  float color[3] = {0.05f, 0.15f, 0.2f};
+  float fogEnd = 10;
 };
 
 // A terrain layer's materials (opaque: where it is the lowest layer; overlay:
@@ -65,6 +81,9 @@ public:
   // variants of one material (a vehicle's paint); tint multiplies the albedo
   // of materials painted with the vehicle colour. 0 when unknown.
   uint64_t material(const std::string &name, bool terrain, uint64_t salt = 0, const float *paint = nullptr);
+  // A body of water's material, its mesh coordinates in metres over
+  // metresPerUv (out); medium: its look from inside.
+  uint64_t water(const scene::Water &water, float &metresPerUv, WaterMedium &medium);
   // A terrain's layers (by layer index; see terrainLayers in the .cpp).
   std::vector<TerrainLayer> terrainLayers(const terrain::HeightField &field, const scene::Terrain &placement);
   size_t textureCount() const { return m_textures.size(); }

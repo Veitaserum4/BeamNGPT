@@ -9,6 +9,7 @@
 #include <remix/remix_sky_ext.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -49,7 +50,24 @@ struct MeshItem {
 struct SunItem {
   float direction[3], radiance[3];
 };
-using Item = std::variant<TextureItem, MaterialItem, MeshItem, SunItem>;
+// An ocean (WaterPlane) whose waves move: drawn on the render thread round
+// the camera every frame (see updateOcean).
+struct OceanItem {
+  uint64_t material = 0;
+  float z = 0, centre[2] = {}, metresPerUv = 1;
+  scene::Water::Wave waves[3];
+  float waveMagnitude = 1, undulateMaxDist = 50;
+};
+using Item = std::variant<TextureItem, MaterialItem, MeshItem, SunItem, OceanItem>;
+
+// Where a body of water is, for the camera inside it.
+struct WaterVolume {
+  scene::Water::Kind kind = scene::Water::Kind::Plane;
+  float z = 0;                  // Plane: the surface
+  scene::Transform toLocal;     // Block: world to the unit box (x, y in -0.5..0.5, z in -1..0)
+  std::vector<std::array<float, 5>> river; // River samples: x y z, half width, depth
+  assets::WaterMedium medium;
+};
 
 struct Shared {
   std::mutex lock;
@@ -60,7 +78,45 @@ struct Shared {
   float sunDirection[3] = {0, 0, -1}, sunRadiance[3] = {0, 0, 0};
   bool spawnValid = false;
   float spawn[3] = {};
+  std::vector<WaterVolume> waters;
 };
+
+// The inverse of an affine transform (identity when singular).
+scene::Transform inverse(const scene::Transform &t) {
+  const float(*m)[4] = t.m;
+  const float det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  scene::Transform r;
+  if (std::fabs(det) < 1e-12f)
+    return r;
+  const float inv = 1 / det;
+  r.m[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv;
+  r.m[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv;
+  r.m[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv;
+  r.m[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv;
+  r.m[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv;
+  r.m[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv;
+  r.m[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv;
+  r.m[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv;
+  r.m[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv;
+  for (int i = 0; i < 3; ++i)
+    r.m[i][3] = -(r.m[i][0] * m[0][3] + r.m[i][1] * m[1][3] + r.m[i][2] * m[2][3]);
+  return r;
+}
+
+// A Catmull-Rom point (and width, depth, normal: the node's fields 3..7)
+// between nodes b and c of a, b, c, d.
+std::array<float, 8> catmullRom(const std::array<float, 8> &a, const std::array<float, 8> &b,
+                                const std::array<float, 8> &c, const std::array<float, 8> &d, float t) {
+  std::array<float, 8> out;
+  const float t2 = t * t, t3 = t2 * t;
+  for (int i = 0; i < 3; ++i)
+    out[i] = 0.5f * (2 * b[i] + (c[i] - a[i]) * t + (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * t2 +
+                     (3 * b[i] - a[i] - 3 * c[i] + d[i]) * t3);
+  for (int i = 3; i < 8; ++i)
+    out[i] = b[i] + (c[i] - b[i]) * t;
+  return out;
+}
 
 std::string g_installDir;
 std::atomic<uint64_t> g_generation{0};
@@ -78,11 +134,28 @@ struct Live {
   remixapi_LightHandle sunLight = nullptr;
   remixapi_MaterialHandle fallback = nullptr;
   uint64_t triangles = 0;
+  // The ocean: a wave grid round the camera and the still water round it
+  // (a square ring of 8 quads whose hole is the grid).
+  struct Ocean {
+    OceanItem item;
+    remixapi_MeshHandle waves = nullptr, ring = nullptr;
+    uint32_t n = 0;          // grid quads a side
+    float spacing = 1;       // metres between grid vertices
+    std::vector<float> positions, normals, texcoords, ringPositions, ringTexcoords;
+    float lastCentre[2] = {1e30f, 1e30f};
+    bool lastFlat = false;
+    std::chrono::steady_clock::time_point start;
+  };
+  std::unique_ptr<Ocean> ocean;
 };
 Live g_live;
 // Counts for status(), which runs on other threads.
 std::atomic<size_t> g_liveTextures{0}, g_liveMaterials{0}, g_liveMeshes{0}, g_liveInstances{0};
 std::atomic<uint64_t> g_liveTriangles{0};
+
+// The camera's position (setViewer), for the ocean's waves.
+std::mutex g_viewerLock;
+float g_viewer[3] = {0, 0, 1e6f};
 
 // The runtime's retained scene instances (named exports of remix.dll).
 template <class Fn> Fn sceneFunction(const char *name) {
@@ -164,6 +237,8 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
 
   // Terrain: one mesh per chunk, UVs in the material's texture repeats.
   uint32_t chunkIndex = 0;
+  bool haveCentre = false;
+  float levelCentre[2] = {0, 0}; // the first terrain's middle (the ocean's)
   for (const auto &t : level.terrains) {
     if (cancelled(generation))
       return;
@@ -172,6 +247,11 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     if (!fs.read(t.file, bytes) || !terrain::parse(bytes, field, &error)) {
       log("world: terrain %s: %s", t.file.c_str(), error.c_str());
       continue;
+    }
+    if (!haveCentre) {
+      haveCentre = true;
+      levelCentre[0] = t.position[0] + field.size * t.squareSize * 0.5f;
+      levelCentre[1] = t.position[1] + field.size * t.squareSize * 0.5f;
     }
     // Simplified to within BEAMPT_TERRAIN_ERROR metres (0: every sample).
     static const float terrainError = [] {
@@ -258,6 +338,139 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     item.instances.push_back(scene::Transform{});
     push(*shared, std::move(item));
   }
+  // Water: its surface, both sides seen (the camera's medium from below).
+  static const bool waterEnabled = [] {
+    char v[8];
+    return !(GetEnvironmentVariableA("BEAMPT_WATER", v, sizeof(v)) && v[0] == '0');
+  }();
+  uint32_t waterIndex = 0;
+  for (const auto &w : waterEnabled ? level.waters : std::vector<scene::Water>{}) {
+    float metresPerUv = 1;
+    WaterVolume volume;
+    volume.kind = w.kind;
+    const uint64_t materialHash = preparer.water(w, metresPerUv, volume.medium);
+    MeshItem item;
+    item.hash = fnv("water#" + w.name + "#" + std::to_string(waterIndex++));
+    mesh::Surface s;
+    s.material = w.name;
+    auto vertex = [&](float x, float y, float z, float u, float v, const float n[3]) {
+      mesh::Vertex vert{};
+      vert.position[0] = x;
+      vert.position[1] = y;
+      vert.position[2] = z;
+      std::memcpy(vert.normal, n, sizeof(vert.normal));
+      vert.uv[0] = u / metresPerUv;
+      vert.uv[1] = v / metresPerUv;
+      s.vertices.push_back(vert);
+    };
+    static const float up[3] = {0, 0, 1};
+    static const bool waves = [] {
+      char v[8];
+      return !(GetEnvironmentVariableA("BEAMPT_WATER_WAVES", v, sizeof(v)) && v[0] == '0');
+    }();
+    if (w.kind == scene::Water::Kind::Plane && waves && materialHash) {
+      // Moving waves: built round the camera on the render thread.
+      OceanItem ocean;
+      ocean.material = materialHash;
+      ocean.z = w.transform.m[2][3];
+      std::memcpy(ocean.centre, levelCentre, sizeof(ocean.centre));
+      ocean.metresPerUv = metresPerUv;
+      std::copy_n(w.waves, 3, ocean.waves);
+      ocean.waveMagnitude = w.waveMagnitude;
+      ocean.undulateMaxDist = std::max(w.undulateMaxDist, 1.0f);
+      volume.z = ocean.z;
+      push(*shared, std::move(ocean));
+      std::lock_guard<std::mutex> guard(shared->lock);
+      shared->waters.push_back(std::move(volume));
+      continue;
+    }
+    if (w.kind == scene::Water::Kind::Plane) {
+      // To the horizon: 16 x 16 tiles of 2.5 km round the level.
+      const float z = w.transform.m[2][3], tile = 2500;
+      volume.z = z;
+      constexpr int n = 16;
+      for (int j = 0; j <= n; ++j)
+        for (int i = 0; i <= n; ++i) {
+          const float x = levelCentre[0] + (i - n / 2) * tile, y = levelCentre[1] + (j - n / 2) * tile;
+          // Coordinates from the tile's corner keep their precision.
+          vertex(x, y, z, x - levelCentre[0], y - levelCentre[1], up);
+        }
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+          const uint32_t a = j * (n + 1) + i;
+          s.indices.insert(s.indices.end(), {a, a + 1, a + n + 2, a, a + n + 2, a + n + 1});
+        }
+    } else if (w.kind == scene::Water::Kind::Block) {
+      volume.toLocal = inverse(w.transform);
+      static const float corners[4][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f}};
+      float normal[3];
+      w.transform.applyDir(up, normal);
+      const float length = std::max(std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]), 1e-6f);
+      for (float &c : normal)
+        c /= length;
+      for (const auto &c : corners) {
+        const float local[3] = {c[0], c[1], 0};
+        float p[3];
+        w.transform.apply(local, p);
+        // Texture in world metres, as BeamNG's water.
+        vertex(p[0], p[1], p[2], p[0], p[1], normal);
+      }
+      s.indices = {0, 1, 3, 0, 3, 2};
+    } else {
+      // The river's spline, a cross-section every subdivideLength metres.
+      const auto &nodes = w.nodes;
+      float along = 0, previous[3] = {};
+      bool first = true;
+      for (size_t k = 0; k + 1 < nodes.size(); ++k) {
+        const auto &a = nodes[k ? k - 1 : 0], &b = nodes[k], &c = nodes[k + 1],
+                   &d = nodes[std::min(k + 2, nodes.size() - 1)];
+        const float span = std::sqrt((c[0] - b[0]) * (c[0] - b[0]) + (c[1] - b[1]) * (c[1] - b[1]) + (c[2] - b[2]) * (c[2] - b[2]));
+        const int steps = std::max(1, int(std::ceil(span / w.subdivideLength)));
+        for (int i = (k == 0 ? 0 : 1); i <= steps; ++i) {
+          const float t = float(i) / steps;
+          const auto p = catmullRom(a, b, c, d, t);
+          // The tangent by a small step along the spline.
+          const auto q = catmullRom(a, b, c, d, std::min(t + 0.01f, 1.0f));
+          const auto o = catmullRom(a, b, c, d, std::max(t - 0.01f, 0.0f));
+          float tangent[3] = {q[0] - o[0], q[1] - o[1], q[2] - o[2]};
+          float n[3] = {p[5], p[6], p[7]};
+          float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+          if (nl < 1e-6f)
+            n[0] = 0, n[1] = 0, n[2] = 1, nl = 1;
+          for (float &x : n)
+            x /= nl;
+          float side[3] = {tangent[1] * n[2] - tangent[2] * n[1], tangent[2] * n[0] - tangent[0] * n[2],
+                           tangent[0] * n[1] - tangent[1] * n[0]};
+          const float sl = std::max(std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]), 1e-6f);
+          for (float &x : side)
+            x /= sl;
+          if (!first)
+            along += std::sqrt((p[0] - previous[0]) * (p[0] - previous[0]) + (p[1] - previous[1]) * (p[1] - previous[1]) +
+                               (p[2] - previous[2]) * (p[2] - previous[2]));
+          first = false;
+          std::memcpy(previous, p.data(), sizeof(previous));
+          const float half = std::max(p[3], 0.1f) * 0.5f;
+          // u across (left edge 0), v along the flow.
+          vertex(p[0] - side[0] * half, p[1] - side[1] * half, p[2] - side[2] * half, 0, along, n);
+          vertex(p[0] + side[0] * half, p[1] + side[1] * half, p[2] + side[2] * half, 2 * half, along, n);
+          volume.river.push_back({p[0], p[1], p[2], half, std::max(p[4], 0.1f)});
+        }
+      }
+      for (uint32_t i = 0; i + 3 < s.vertices.size(); i += 2)
+        s.indices.insert(s.indices.end(), {i, i + 1, i + 3, i, i + 3, i + 2});
+    }
+    if (s.indices.empty() || !materialHash)
+      continue;
+    item.materialHashes.push_back(materialHash);
+    item.surfaces.push_back(std::move(s));
+    item.instances.push_back(scene::Transform{});
+    item.doubleSided = true;
+    push(*shared, std::move(item));
+    std::lock_guard<std::mutex> guard(shared->lock);
+    shared->waters.push_back(std::move(volume));
+  }
+  if (!level.waters.empty())
+    log("world: %zu bodies of water%s", level.waters.size(), waterEnabled ? "" : " (off: BEAMPT_WATER=0)");
   // Static shapes: one mesh per unique shape, an instance per TSStatic.
   std::unordered_map<std::string, std::vector<scene::Transform>> byShape;
   std::vector<std::string> order;
@@ -495,6 +708,185 @@ void createSun(remixapi_Interface &api, const SunItem &s) {
       s.radiance[0]);
 }
 
+remixapi_MeshHandle createDynamicMesh(remixapi_Interface &api, uint64_t hash, const std::vector<float> &positions,
+                                      const std::vector<float> &normals, const std::vector<float> &texcoords,
+                                      const std::vector<uint32_t> &indices, remixapi_MaterialHandle material) {
+  const size_t count = positions.size() / 3;
+  std::vector<remixapi_HardcodedVertex> vertices(count);
+  for (size_t v = 0; v < count; ++v) {
+    remixapi_HardcodedVertex hv = {};
+    std::memcpy(hv.position, &positions[v * 3], sizeof(hv.position));
+    if (!normals.empty())
+      std::memcpy(hv.normal, &normals[v * 3], sizeof(hv.normal));
+    else
+      hv.normal[2] = 1;
+    std::memcpy(hv.texcoord, &texcoords[v * 2], sizeof(hv.texcoord));
+    hv.color = 0xFFFFFFFF;
+    vertices[v] = hv;
+  }
+  remixapi_MeshInfoSurfaceTriangles tri = {};
+  tri.vertices_values = vertices.data();
+  tri.vertices_count = vertices.size();
+  tri.indices_values = indices.data();
+  tri.indices_count = indices.size();
+  tri.material = material;
+  remixapi_MeshInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  info.hash = hash;
+  info.surfaces_values = &tri;
+  info.surfaces_count = 1;
+  remixapi_MeshHandle mesh = nullptr;
+  if (api.CreateMesh(&info, &mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    log("world: CreateMesh failed (ocean)");
+    return nullptr;
+  }
+  return mesh;
+}
+
+// The grid's and the ring's vertices for a camera (BeamNG's undulation:
+// waterV.hlsl). Returns whether every wave height is zero.
+bool oceanVertices(Live::Ocean &o, const float eye[3], float seconds, const float centre[2]) {
+  const OceanItem &it = o.item;
+  const uint32_t n = o.n;
+  const float half = n * o.spacing * 0.5f;
+  const float minDist = std::min(15.0f, it.undulateMaxDist), maxDist = it.undulateMaxDist;
+  bool flat = true;
+  for (uint32_t j = 0; j <= n; ++j)
+    for (uint32_t i = 0; i <= n; ++i) {
+      const size_t v = size_t(j) * (n + 1) + i;
+      const float x = centre[0] - half + i * o.spacing, y = centre[1] - half + j * o.spacing;
+      const float dx = x - eye[0], dy = y - eye[1], dz = it.z - eye[2];
+      const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+      // Within the ring's hole the edge stays flat: the grid meets it there.
+      const bool edge = i == 0 || j == 0 || i == n || j == n;
+      const float fade =
+          edge ? 0 : 1 - std::max(0.0f, std::min(maxDist, distance) - minDist) / std::max(maxDist - minDist, 1e-5f);
+      float h = 0, gx = 0, gy = 0;
+      if (fade > 0)
+        for (const auto &w : it.waves) {
+          const float a = w.magnitude * it.waveMagnitude * fade;
+          const float phase = seconds * w.speed + x * w.direction[0] + y * w.direction[1];
+          h += a * std::sin(phase);
+          const float c = a * std::cos(phase);
+          gx += c * w.direction[0];
+          gy += c * w.direction[1];
+        }
+      flat = flat && h == 0;
+      o.positions[v * 3 + 0] = x;
+      o.positions[v * 3 + 1] = y;
+      o.positions[v * 3 + 2] = it.z + h;
+      const float l = std::sqrt(gx * gx + gy * gy + 1);
+      o.normals[v * 3 + 0] = -gx / l;
+      o.normals[v * 3 + 1] = -gy / l;
+      o.normals[v * 3 + 2] = 1 / l;
+      o.texcoords[v * 2 + 0] = (x - it.centre[0]) / it.metresPerUv;
+      o.texcoords[v * 2 + 1] = (y - it.centre[1]) / it.metresPerUv;
+    }
+  // The ring: x and y lines at the far edges and the grid's edges.
+  constexpr float extent = 20000;
+  const float xs[4] = {it.centre[0] - extent, centre[0] - half, centre[0] + half, it.centre[0] + extent};
+  const float ys[4] = {it.centre[1] - extent, centre[1] - half, centre[1] + half, it.centre[1] + extent};
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) {
+      const int v = j * 4 + i;
+      o.ringPositions[v * 3 + 0] = xs[i];
+      o.ringPositions[v * 3 + 1] = ys[j];
+      o.ringPositions[v * 3 + 2] = it.z;
+      o.ringTexcoords[v * 2 + 0] = (xs[i] - it.centre[0]) / it.metresPerUv;
+      o.ringTexcoords[v * 2 + 1] = (ys[j] - it.centre[1]) / it.metresPerUv;
+    }
+  return flat;
+}
+
+void createOcean(remixapi_Interface &api, const OceanItem &item) {
+  auto o = std::make_unique<Live::Ocean>();
+  o->item = item;
+  static const uint32_t grid = [] {
+    char v[16];
+    const int g = GetEnvironmentVariableA("BEAMPT_WAVE_GRID", v, sizeof(v)) ? std::atoi(v) : 160;
+    return uint32_t(std::clamp(g, 16, 512));
+  }();
+  o->n = grid;
+  // The grid reaches past undulateMaxDist, where the waves are gone.
+  o->spacing = std::max(0.2f, 2 * item.undulateMaxDist * 1.1f / grid);
+  const size_t count = size_t(grid + 1) * (grid + 1);
+  o->positions.resize(count * 3);
+  o->normals.resize(count * 3);
+  o->texcoords.resize(count * 2);
+  o->ringPositions.resize(16 * 3);
+  o->ringTexcoords.resize(16 * 2);
+  o->start = std::chrono::steady_clock::now();
+  float eye[3];
+  {
+    std::lock_guard<std::mutex> guard(g_viewerLock);
+    std::memcpy(eye, g_viewer, sizeof(eye));
+  }
+  const float centre[2] = {std::round(eye[0] / o->spacing) * o->spacing, std::round(eye[1] / o->spacing) * o->spacing};
+  oceanVertices(*o, eye, 0, centre);
+  std::vector<uint32_t> indices;
+  indices.reserve(size_t(grid) * grid * 6);
+  for (uint32_t j = 0; j < grid; ++j)
+    for (uint32_t i = 0; i < grid; ++i) {
+      const uint32_t a = j * (grid + 1) + i;
+      indices.insert(indices.end(), {a, a + 1, a + grid + 2, a, a + grid + 2, a + grid + 1});
+    }
+  std::vector<uint32_t> ringIndices;
+  for (uint32_t j = 0; j < 3; ++j)
+    for (uint32_t i = 0; i < 3; ++i) {
+      if (i == 1 && j == 1)
+        continue; // the grid's hole
+      const uint32_t a = j * 4 + i;
+      ringIndices.insert(ringIndices.end(), {a, a + 1, a + 5, a, a + 5, a + 4});
+    }
+  const remixapi_MaterialHandle material = g_live.cache.material(item.material);
+  const remixapi_MaterialHandle use = material ? material : g_live.fallback;
+  o->waves = createDynamicMesh(api, 0x4F4345414E57ull, o->positions, o->normals, o->texcoords, indices, use);
+  o->ring = createDynamicMesh(api, 0x4F4345414E52ull, o->ringPositions, {}, o->ringTexcoords, ringIndices, use);
+  std::memcpy(o->lastCentre, centre, sizeof(centre));
+  g_live.triangles += indices.size() / 3 + ringIndices.size() / 3;
+  log("world: ocean at %.1f m: %u x %u wave grid every %.2f m (waves %.3f %.3f %.3f m, to %.0f m)", item.z, grid, grid,
+      o->spacing, item.waves[0].magnitude * item.waveMagnitude, item.waves[1].magnitude * item.waveMagnitude,
+      item.waves[2].magnitude * item.waveMagnitude, item.undulateMaxDist);
+  g_live.ocean = std::move(o);
+}
+
+// Every frame: the waves round the camera, then both meshes drawn.
+void updateOcean(remixapi_Interface &api) {
+  auto &o = g_live.ocean;
+  if (!o || !o->waves || !o->ring)
+    return;
+  static const auto updateMesh = sceneFunction<PFN_remixapi_UpdateMeshVerticesEXT>("remixapi_UpdateMeshVerticesEXT");
+  float eye[3];
+  {
+    std::lock_guard<std::mutex> guard(g_viewerLock);
+    std::memcpy(eye, g_viewer, sizeof(eye));
+  }
+  const float centre[2] = {std::round(eye[0] / o->spacing) * o->spacing, std::round(eye[1] / o->spacing) * o->spacing};
+  const bool moved = centre[0] != o->lastCentre[0] || centre[1] != o->lastCentre[1];
+  // Above the waves' reach the grid is flat: updated only when it moves.
+  const bool reach = std::fabs(eye[2] - o->item.z) < o->item.undulateMaxDist;
+  if (updateMesh && (moved || reach || !o->lastFlat)) {
+    const float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - o->start).count();
+    o->lastFlat = oceanVertices(*o, eye, std::fmod(seconds, 3600.0f), centre);
+    const remixapi_MeshVerticesEXT grid = {0, uint32_t(o->positions.size() / 3), o->positions.data(),
+                                           o->normals.data(), o->texcoords.data()};
+    updateMesh(o->waves, 1, &grid);
+    if (moved) {
+      const remixapi_MeshVerticesEXT ring = {0, 16, o->ringPositions.data(), nullptr, o->ringTexcoords.data()};
+      updateMesh(o->ring, 1, &ring);
+    }
+    std::memcpy(o->lastCentre, centre, sizeof(centre));
+  }
+  for (const remixapi_MeshHandle mesh : {o->waves, o->ring}) {
+    remixapi_InstanceInfo inst = {};
+    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+    inst.mesh = mesh;
+    inst.transform.matrix[0][0] = inst.transform.matrix[1][1] = inst.transform.matrix[2][2] = 1;
+    inst.doubleSided = true;
+    api.DrawInstance(&inst);
+  }
+}
+
 void destroyLive(remixapi_Interface &api) {
   static const auto remove = sceneFunction<PFN_remixapi_RemoveSceneInstancesEXT>("remixapi_RemoveSceneInstancesEXT");
   if (remove && !g_live.instances.empty())
@@ -504,6 +896,12 @@ void destroyLive(remixapi_Interface &api) {
   g_live.cache.destroyAll(api); // the fallback is among its materials
   if (g_live.sunLight)
     api.DestroyLight(g_live.sunLight);
+  if (g_live.ocean) {
+    if (g_live.ocean->waves)
+      api.DestroyMesh(g_live.ocean->waves);
+    if (g_live.ocean->ring)
+      api.DestroyMesh(g_live.ocean->ring);
+  }
   g_live = Live{};
 }
 
@@ -574,9 +972,15 @@ void update(remixapi_Interface &api, double budgetMs) {
       createMesh(api, *mesh);
     else if (auto *sun = std::get_if<SunItem>(&item))
       createSun(api, *sun);
+    else if (auto *ocean = std::get_if<OceanItem>(&item)) {
+      if (!g_live.fallback)
+        g_live.fallback = g_live.cache.createMaterial(api, 0xBEA3F00Dull, nullptr);
+      createOcean(api, *ocean);
+    }
     if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs)
       break;
   }
+  updateOcean(api);
   // Lights are drawn every frame; the NUMOS sky, while it renders, lights the
   // scene with its own sun or moon.
   if (g_live.sunLight && !sky::rendering())
@@ -609,6 +1013,47 @@ bool sun(float direction[3], float radiance[3]) {
   std::memcpy(direction, current->sunDirection, 3 * sizeof(float));
   std::memcpy(radiance, current->sunRadiance, 3 * sizeof(float));
   return true;
+}
+
+void setViewer(const float position[3]) {
+  std::lock_guard<std::mutex> guard(g_viewerLock);
+  std::memcpy(g_viewer, position, sizeof(g_viewer));
+}
+
+bool waterAt(const float eye[3], float color[3], float &fogEnd) {
+  std::shared_ptr<Shared> current;
+  {
+    std::lock_guard<std::mutex> guard(g_requestLock);
+    current = g_current;
+  }
+  if (!current)
+    return false;
+  std::lock_guard<std::mutex> guard(current->lock);
+  for (const auto &w : current->waters) {
+    bool inside = false;
+    if (w.kind == scene::Water::Kind::Plane) {
+      inside = eye[2] < w.z;
+    } else if (w.kind == scene::Water::Kind::Block) {
+      float p[3];
+      w.toLocal.apply(eye, p);
+      inside = std::fabs(p[0]) <= 0.5f && std::fabs(p[1]) <= 0.5f && p[2] <= 0 && p[2] >= -1;
+    } else {
+      for (size_t i = 0; i + 1 < w.river.size() && !inside; ++i) {
+        const auto &a = w.river[i], &b = w.river[i + 1];
+        const float dx = b[0] - a[0], dy = b[1] - a[1], length2 = dx * dx + dy * dy;
+        const float t = length2 > 0 ? std::clamp(((eye[0] - a[0]) * dx + (eye[1] - a[1]) * dy) / length2, 0.0f, 1.0f) : 0;
+        const float x = a[0] + dx * t - eye[0], y = a[1] + dy * t - eye[1];
+        const float half = a[3] + (b[3] - a[3]) * t, z = a[2] + (b[2] - a[2]) * t, depth = a[4] + (b[4] - a[4]) * t;
+        inside = x * x + y * y <= half * half && eye[2] < z && eye[2] > z - depth;
+      }
+    }
+    if (inside) {
+      std::memcpy(color, w.medium.color, 3 * sizeof(float));
+      fogEnd = w.medium.fogEnd;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool spawnPoint(float position[3]) {

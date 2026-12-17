@@ -41,6 +41,39 @@ struct GroundPlane {
   float scaleU = 1, scaleV = 1;
 };
 
+// A body of water (WaterPlane: an ocean to the horizon at its height;
+// WaterBlock: a box whose top is the surface; River: a spline of nodes).
+struct Water {
+  enum class Kind { Plane, Block, River } kind = Kind::Plane;
+  std::string name;
+  Transform transform; // Block: position, rotation and scale (x, y size, z depth)
+  // River nodes: x y z (world), width, depth, normal x y z.
+  std::vector<std::array<float, 8>> nodes;
+  float subdivideLength = 3;
+  float baseColor[3] = {0.1f, 0.3f, 0.4f};      // 0..1, sRGB
+  float underwaterColor[3] = {0.1f, 0.3f, 0.4f}; // 0..1, sRGB
+  bool hasUnderwaterColor = false;
+  float fogDensity = 0.1f, fogDensityOffset = 0; // per metre, metres
+  float depthGradientMax = 50;
+  std::string depthGradientTex;
+  std::string rippleTex;
+  // Its three ripple layers: texture scale (metres a repeat), direction,
+  // speed (repeats a second) and magnitude.
+  struct Ripple {
+    float scale[2] = {1, 1}, direction[2] = {0, 1}, speed = 0, magnitude = 1;
+  } ripples[3];
+  float rippleMagnitude = 1;
+  // Its three waves (BeamNG's vertex undulation): height += magnitude x
+  // sin(speed x t + direction . xy), each magnitude times overallWaveMagnitude;
+  // full within 15 m of the camera, none beyond undulateMaxDist.
+  struct Wave {
+    float direction[2] = {0, 1}, speed = 1, magnitude = 0.2f;
+  } waves[3];
+  float waveMagnitude = 1;
+  float undulateMaxDist = 50;
+  float specularPower = 48;
+};
+
 struct Sun {
   bool present = false;
   float azimuth = 0, elevation = 45; // degrees
@@ -65,6 +98,7 @@ struct Level {
   std::vector<StaticShape> statics;
   std::vector<Terrain> terrains;
   std::vector<GroundPlane> groundPlanes;
+  std::vector<Water> waters;
   std::vector<Spawn> spawns;
   Sun sun;
   Fog fog;

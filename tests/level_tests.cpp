@@ -216,6 +216,21 @@ static void installTests(const char *install) {
   CHECK(scene::loadLevel(fs, "/levels/gridmap_v2/", grid, &error));
   CHECK(grid.terrains.size() == 1);
   CHECK(!grid.statics.empty());
+  {
+    // Water: gridmap_v2's blocks and rivers, their ripple maps found.
+    size_t blocks = 0, rivers = 0;
+    for (const auto &w : grid.waters) {
+      blocks += w.kind == scene::Water::Kind::Block;
+      if (w.kind == scene::Water::Kind::River) {
+        ++rivers;
+        CHECK(w.nodes.size() >= 2);
+      }
+      CHECK(w.fogDensity > 0);
+      CHECK(fs.exists(w.rippleTex));
+    }
+    CHECK(blocks > 0 && rivers > 0);
+    std::printf("water: %zu bodies (%zu blocks, %zu rivers)\n", grid.waters.size(), blocks, rivers);
+  }
   if (!grid.terrains.empty()) {
     terrain::HeightField field;
     CHECK(fs.read(grid.terrains[0].file, bytes));

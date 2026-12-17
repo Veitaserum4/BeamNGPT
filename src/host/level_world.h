@@ -29,6 +29,11 @@ void releaseAll(remixapi_Interface &api);
 // The loaded level's sun as a distant light (direction the light travels,
 // radiance), false without a level.
 bool sun(float direction[3], float radiance[3]);
+// Render thread: the camera's position this frame (the ocean's waves follow it).
+void setViewer(const float position[3]);
+// Whether a point is inside the loaded level's water, and that water's look
+// from inside (linear colour, the distance it fades to it over).
+bool waterAt(const float eye[3], float color[3], float &fogEnd);
 // A spawn point of the loaded level (camera fallback before Lua reports one).
 bool spawnPoint(float position[3]);
 

@@ -192,6 +192,7 @@ void setupCamera() {
     return;
   if (!c.valid)
     c.position[2] += 2;
+  world::setViewer(c.position);
   RECT rect = {};
   GetClientRect(g_window.load(), &rect);
   const float aspect =
@@ -219,6 +220,25 @@ void setupCamera() {
   p.aspect = aspect;
   p.nearPlane = c.nearPlane > 0 ? c.nearPlane : 0.1f;
   p.farPlane = c.farPlane > p.nearPlane ? c.farPlane : 20000;
+  // Under water: the camera sees through the water's body, fading to its
+  // colour as the surface does (BEAMPT_UNDERWATER=0: not sent).
+  static const bool underwater = [] {
+    char v[8];
+    return !(GetEnvironmentVariableA("BEAMPT_UNDERWATER", v, sizeof(v)) && v[0] == '0');
+  }();
+  remixapi_CameraMediumEXT medium = {};
+  medium.sType = REMIXAPI_STRUCT_TYPE_CAMERA_MEDIUM_EXT;
+  remixapi_CameraMediumFogEXT mediumFog = {};
+  mediumFog.sType = REMIXAPI_STRUCT_TYPE_CAMERA_MEDIUM_FOG_EXT;
+  float waterColor[3], fogEnd = 0;
+  if (underwater && world::waterAt(c.position, waterColor, fogEnd)) {
+    medium.inside = 1;
+    medium.transmittanceColor = {waterColor[0], waterColor[1], waterColor[2]};
+    medium.transmittanceMeasurementDistance = std::max(fogEnd, 0.1f);
+    mediumFog.fogEnd = std::max(fogEnd, 0.1f);
+    medium.pNext = &mediumFog;
+    p.pNext = &medium;
+  }
   remixapi_CameraInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO;
   info.pNext = &p;

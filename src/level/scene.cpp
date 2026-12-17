@@ -1,5 +1,7 @@
 #include "level/scene.h"
 
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -86,6 +88,8 @@ struct Builder {
       g.scaleU = float(o["scaleU"].asNumber(1));
       g.scaleV = float(o["scaleV"].asNumber(1));
       level.groundPlanes.push_back(std::move(g));
+    } else if (cls == "WaterPlane" || cls == "WaterBlock" || cls == "River") {
+      water(o, Transform::compose(parent, local), cls);
     } else if (cls == "SpawnSphere") {
       Spawn s;
       s.name = o["name"].asString();
@@ -111,6 +115,101 @@ struct Builder {
     // Legacy prefab children (TorqueScript files).
     for (const auto &child : o["__children"].array)
       object(child, cls == "Prefab" ? Transform::compose(parent, local) : parent, depth + 1);
+  }
+
+  // A colour as BeamNG writes them: 0-255 (or 0-1) numbers, or a name.
+  static bool color(const json::Value &v, float out[3]) {
+    float c[4] = {0, 0, 0, 1};
+    if (v.isString() && !v.string.empty() && !std::isdigit(static_cast<unsigned char>(v.string[0])) &&
+        v.string[0] != '-' && v.string[0] != '.') {
+      static const std::pair<const char *, std::array<float, 3>> names[] = {
+          {"black", {0, 0, 0}}, {"white", {1, 1, 1}}, {"gray", {0.5f, 0.5f, 0.5f}}, {"grey", {0.5f, 0.5f, 0.5f}},
+          {"blue", {0, 0, 1}},  {"green", {0, 1, 0}}, {"red", {1, 0, 0}}};
+      for (const auto &n : names)
+        if (_stricmp(n.first, v.string.c_str()) == 0) {
+          std::memcpy(out, n.second.data(), 3 * sizeof(float));
+          return true;
+        }
+      return false;
+    }
+    if (!floats(v, c, 3))
+      return false;
+    const bool bytes = c[0] > 1 || c[1] > 1 || c[2] > 1;
+    for (int i = 0; i < 3; ++i)
+      out[i] = std::clamp(bytes ? c[i] / 255 : c[i], 0.0f, 1.0f);
+    return true;
+  }
+
+  void water(const json::Value &o, const Transform &xf, const std::string &cls) {
+    Water w;
+    w.kind = cls == "WaterPlane" ? Water::Kind::Plane : cls == "WaterBlock" ? Water::Kind::Block : Water::Kind::River;
+    w.name = o["name"].asString();
+    w.transform = xf;
+    if (w.kind == Water::Kind::Block) {
+      // Torque's WaterBlock: its scale is the box's size (objectTransform
+      // applied it); left out, 100 x 100 x 10.
+      const float s[3] = {100, 100, 10};
+      if (o["scale"].type == json::Value::Type::Null)
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c)
+            w.transform.m[r][c] *= s[c];
+    }
+    for (const auto &n : o["nodes"].array) {
+      std::array<float, 8> node = {0, 0, 0, 10, 5, 0, 0, 1};
+      for (size_t i = 0; i < 8 && i < n.size(); ++i)
+        node[i] = float(n[i].asNumber(node[i]));
+      w.nodes.push_back(node);
+    }
+    w.subdivideLength = std::max(0.5f, float(o["subdivideLength"].asNumber(3)));
+    color(o["baseColor"], w.baseColor);
+    w.hasUnderwaterColor = color(o["underwaterColor"], w.underwaterColor);
+    w.fogDensity = float(o["waterFogDensity"].asNumber(0.1));
+    w.fogDensityOffset = float(o["waterFogDensityOffset"].asNumber(1));
+    w.depthGradientMax = float(o["depthGradientMax"].asNumber(50));
+    w.depthGradientTex = o["depthGradientTex"].asString();
+    if (!w.depthGradientTex.empty())
+      w.depthGradientTex = vfs::FileSystem::resolve(level.dir, w.depthGradientTex);
+    w.rippleTex = o["rippleTex"].asString("core/art/water/ripple.dds");
+    w.rippleTex = vfs::FileSystem::resolve(level.dir, w.rippleTex);
+    const auto &ripples = o["Ripples (texture animation)"];
+    // Torque's defaults for layers that leave fields out.
+    static const Water::Ripple defaults[3] = {{{7.14f, 7.14f}, {0, 1}, 0.065f, 1},
+                                              {{6.25f, 12.5f}, {0.707f, 0.707f}, 0.09f, 1},
+                                              {{50, 50}, {0.5f, 0.86f}, 0.04f, 0.3f}};
+    for (int i = 0; i < 3; ++i) {
+      Water::Ripple r = defaults[i];
+      if (ripples.isArray() && size_t(i) < ripples.size()) {
+        const auto &layer = ripples[size_t(i)];
+        floats(layer["rippleTexScale"], r.scale, 2);
+        floats(layer["rippleDir"], r.direction, 2);
+        if (layer["rippleSpeed"].type == json::Value::Type::Number)
+          r.speed = float(layer["rippleSpeed"].asNumber());
+        if (layer["rippleMagnitude"].type == json::Value::Type::Number)
+          r.magnitude = float(layer["rippleMagnitude"].asNumber());
+      }
+      w.ripples[i] = r;
+    }
+    w.rippleMagnitude = float(o["overallRippleMagnitude"].asNumber(1));
+    const auto &waves = o["Waves (vertex undulation)"];
+    static const Water::Wave waveDefaults[3] = {{{0, 1}, 1, 0.2f}, {{0.707f, 0.707f}, 1, 0.2f}, {{0.5f, 0.86f}, 1, 0.2f}};
+    for (int i = 0; i < 3; ++i) {
+      Water::Wave wave = waveDefaults[i];
+      if (waves.isArray() && size_t(i) < waves.size()) {
+        const auto &layer = waves[size_t(i)];
+        floats(layer["waveDir"], wave.direction, 2);
+        if (layer["waveSpeed"].type == json::Value::Type::Number)
+          wave.speed = float(layer["waveSpeed"].asNumber());
+        if (layer["waveMagnitude"].type == json::Value::Type::Number)
+          wave.magnitude = float(layer["waveMagnitude"].asNumber());
+      }
+      w.waves[i] = wave;
+    }
+    w.waveMagnitude = float(o["overallWaveMagnitude"].asNumber(1));
+    w.undulateMaxDist = float(o["undulateMaxDist"].asNumber(50));
+    w.specularPower = float(o["specularPower"].asNumber(48));
+    if (w.kind == Water::Kind::River && w.nodes.size() < 2)
+      return;
+    level.waters.push_back(std::move(w));
   }
 
   void prefab(const json::Value &o, const Transform &xf, int depth) {

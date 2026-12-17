@@ -118,6 +118,7 @@ void Library::load(const vfs::FileSystem &fs, const std::vector<std::string> &di
           map("normal", mat.terrainNormal, 0.5f);
           map("roughness", mat.terrainRoughness, 0.3f);
           map("height", mat.terrainHeight, 0.5f);
+          map("ao", mat.terrainAo, 1.0f); // Torque's detail strength unset: 1
           if (mat.terrainColor.base.empty()) { // before v1.5: diffuse, detail and macro maps
             mat.terrainColor.base = mat.baseColor;
             mat.terrainColor.baseSize = mat.terrainTexSize;
