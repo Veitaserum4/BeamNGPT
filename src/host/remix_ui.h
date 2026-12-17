@@ -21,6 +21,10 @@ void install(HWND window, remixapi_Interface *api, WNDPROC gameProc);
 // Restores the window procedure (before the runtime releases its window).
 void uninstall();
 
+// While the panel is open: polls the cursor and mouse buttons into the
+// panel (once a frame, on the thread that ran remixapi Startup).
+void pollInput();
+
 // Whether the panel is open.
 bool active();
 

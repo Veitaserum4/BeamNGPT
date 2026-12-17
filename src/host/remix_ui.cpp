@@ -1,4 +1,5 @@
 #include "remix_ui.h"
+#include "host/log.h"
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_keyboard.h>
@@ -23,6 +24,10 @@ unsigned g_injected = 0, g_rejected = 0;
 char g_status[160] = "not installed";
 int g_pumpError = 0;
 unsigned g_toggles = 0;
+// Window messages seen by the subclass (BeamNG reads its mouse and keys
+// through DirectInput; whether they reach the window at all is logged).
+unsigned g_mouseMessages = 0, g_keyMessages = 0, g_polledButtons = 0;
+bool g_polledDown[3] = {};
 
 // Resolve the runtime's actual SDL module; do not load a second event queue.
 template <class Fn> Fn sdl(const char *name) {
@@ -31,17 +36,31 @@ template <class Fn> Fn sdl(const char *name) {
   return module ? reinterpret_cast<Fn>(GetProcAddress(module, name)) : nullptr;
 }
 
-// BeamNG shows and hides its own cursor (CEF UI); while the panel is open the
-// OS cursor is forced visible here.
+// BeamNG shows and hides its own cursor (CEF UI; it also hides it after a few
+// seconds without mouse movement, which it no longer sees while the panel
+// takes the mouse). While the panel is open the cursor is kept visible on the
+// window's thread (ShowCursor's count belongs to the calling thread's input
+// state): kCursorMessage shows it again whenever it is hidden, and the
+// window answers WM_SETCURSOR with the arrow. Closing undoes exactly the
+// increments made, so the game's own count is left as it was.
+constexpr UINT kCursorMessage = WM_APP + 0x7e2;
+int g_cursorShows = 0; // window thread: ShowCursor(TRUE) calls to undo
+
 void setCursorVisible(bool visible) {
-  static int shown = 0;
-  if (visible && !shown) {
-    while (ShowCursor(TRUE) < 0) {
-    }
-    shown = 1;
-  } else if (!visible && shown) {
-    ShowCursor(FALSE);
-    shown = 0;
+  if (g_window)
+    PostMessageW(g_window, kCursorMessage, visible ? 1 : 0, 0);
+}
+
+// Window thread.
+void applyCursor(bool visible) {
+  if (visible) {
+    for (int i = 0; i < 64 && ShowCursor(TRUE) < 0; ++i)
+      ++g_cursorShows;
+    ++g_cursorShows;
+    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) /* IDC_ARROW */);
+  } else {
+    for (; g_cursorShows > 0; --g_cursorShows)
+      ShowCursor(FALSE);
   }
 }
 
@@ -235,10 +254,18 @@ void hover(bool inside) {
   }
 }
 
+LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l);
+
 // Opens or closes the panel on the proxy's side: input capture and cursor.
 void setActive(bool active) {
   g_active = active;
   ++g_toggles;
+  beampt::log("remix_ui: panel %s; so far %u mouse and %u key messages reached the window, %u polled clicks, "
+              "%u events injected (%u rejected), subclass %s",
+              active ? "opened" : "closed", g_mouseMessages, g_keyMessages, g_polledButtons, g_injected, g_rejected,
+              g_window && GetWindowLongPtrW(g_window, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&windowProc)
+                  ? "on top"
+                  : "replaced");
   if (g_active) {
     // Drop what SDL's own window procedure queued while nobody pumped.
     if (auto flush = sdl<void (*)(Uint32, Uint32)>("SDL_FlushEvents"))
@@ -249,6 +276,8 @@ void setActive(bool active) {
       g_y = float(p.y);
     }
   }
+  for (bool &down : g_polledDown)
+    down = false;
   hover(g_active);
   inject(Input::Focus, 0, g_active);
   if (g_active) inject(Input::Motion, 0, false, g_x, g_y);
@@ -272,23 +301,67 @@ void toggle() {
   pump();
 }
 
+// While the panel is open: the cursor (client coordinates) and the mouse
+// buttons, read each frame and sent to the panel as SDL events. The cursor
+// is released from any clip the game set for mouse look.
+void poll() {
+  if (!g_active || !g_window)
+    return;
+  if (GetForegroundWindow() != g_window) {
+    hover(false);
+    return;
+  }
+  ClipCursor(nullptr);
+  CURSORINFO cursor{sizeof(cursor)};
+  if (GetCursorInfo(&cursor) && (!(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor)) {
+    static auto lastAsk = GetTickCount64();
+    if (GetTickCount64() - lastAsk > 100) { // one request in flight at a time
+      lastAsk = GetTickCount64();
+      setCursorVisible(true);
+    }
+  }
+  POINT p;
+  if (!GetCursorPos(&p) || !ScreenToClient(g_window, &p))
+    return;
+  RECT client;
+  GetClientRect(g_window, &client);
+  const bool inside = p.x >= 0 && p.y >= 0 && p.x < client.right && p.y < client.bottom;
+  hover(inside);
+  const float x = float(p.x), y = float(p.y);
+  bool changed = false;
+  if (x != g_x || y != g_y) {
+    inject(Input::Motion, 0, false, x, y);
+    changed = true;
+  }
+  // GetAsyncKeyState reports physical buttons: swap for a left-handed mouse.
+  const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+  const int keys[3] = {swapped ? VK_RBUTTON : VK_LBUTTON, VK_MBUTTON, swapped ? VK_LBUTTON : VK_RBUTTON};
+  for (int i = 0; i < 3; ++i) {
+    const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+    if (down == g_polledDown[i] || (down && !inside))
+      continue;
+    g_polledDown[i] = down;
+    inject(Input::Button, uint32_t(i + 1), down, x, y);
+    g_polledButtons += down;
+    changed = true;
+  }
+  if (changed)
+    pump();
+}
+
 // True: the message was taken for the panel.
 bool forward(UINT message, WPARAM w, LPARAM l) {
   const float x = float(short(LOWORD(l))), y = float(short(HIWORD(l)));
   switch (message) {
+  // The cursor and buttons are polled (poll()): BeamNG's DirectInput does not
+  // reliably leave them as messages. Consumed so the game does not see them.
   case WM_MOUSEMOVE:
-    // We consume WM_MOUSEMOVE before SDL's window procedure can emit enter.
-    // Without it ImGui falls back to polling the host's warped mouse position.
-    hover(true);
-    inject(Input::Motion, 0, false, x, y);
-    break;
-  case WM_MOUSELEAVE: hover(false); break;
-  case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: inject(Input::Button, 1, true, x, y); break;
-  case WM_LBUTTONUP: inject(Input::Button, 1, false, x, y); break;
-  case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: inject(Input::Button, 2, true, x, y); break;
-  case WM_MBUTTONUP: inject(Input::Button, 2, false, x, y); break;
-  case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: inject(Input::Button, 3, true, x, y); break;
-  case WM_RBUTTONUP: inject(Input::Button, 3, false, x, y); break;
+  case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_LBUTTONUP:
+  case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_MBUTTONUP:
+  case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_RBUTTONUP:
+    (void)x, (void)y;
+    return true;
+  case WM_MOUSELEAVE: return true;
   case WM_MOUSEWHEEL: inject(Input::Wheel, 0, false, 0, 0, float(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA); break;
   case WM_KEYDOWN: case WM_SYSKEYDOWN: inject(Input::Key, uint32_t(w), true); break;
   case WM_KEYUP: case WM_SYSKEYUP:
@@ -304,12 +377,33 @@ bool forward(UINT message, WPARAM w, LPARAM l) {
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+  if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
+    ++g_mouseMessages;
+  else if (message >= WM_KEYFIRST && message <= WM_KEYLAST)
+    ++g_keyMessages;
   if (message == kToggleMessage) {
     toggle();
     return 0;
   }
+  if (message == kCursorMessage) {
+    // A request from before the panel closed must not show it again.
+    applyCursor(w != 0 && g_active);
+    return 0;
+  }
+  if (g_active && message == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) /* IDC_ARROW */);
+    return TRUE;
+  }
   const bool key = message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYDOWN || message == WM_SYSKEYUP;
   const bool repeat = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && (l & (1 << 30));
+  // Alt+X is the host's alone (remix_host pollPanelHotkey toggles the panel):
+  // the runtime never sees it, so its own shortcut cannot toggle the panel a
+  // second time out of step with the host's.
+  if (key && w == 'X' && (GetKeyState(VK_MENU) & 0x8000)) {
+    if (g_active)
+      return 0;
+    return CallWindowProcW(g_previous, window, message, w, l);
+  }
   if (!g_active && key && !repeat) {
     // The game keeps its keys; the runtime sees them for its shortcuts, and a
     // key that opened the panel is the runtime's alone.
@@ -368,6 +462,8 @@ void uninstall() {
 }
 
 bool active() { return g_active; }
+
+void pollInput() { poll(); }
 
 void togglePanel() {
   if (g_api)

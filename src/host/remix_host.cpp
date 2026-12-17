@@ -104,6 +104,8 @@ bool start() {
     return false;
   }
   remix_ui::install(window, &g_api, gameProc);
+  if (char v[8]; GetEnvironmentVariableA("BEAMPT_GPU_TIMERS", v, sizeof(v)) && v[0] == '1' && g_api.SetConfigVariable)
+    g_api.SetConfigVariable("rtx.native.gpuPassTimers", "1");
   g_startedWindow = window;
   log("host: OpenRemix running");
   // Smoke tests without the game (any Vulkan app): load a level at start.
@@ -161,9 +163,10 @@ void submitUi() {
   }
 }
 
-// BeamNG reads the keyboard with DirectInput, so the game window may never
-// see Alt+X as a message: the panel's shortcut is polled here (present
-// thread = the thread that ran Startup), only while the game window has focus.
+// The panel's shortcut, polled (present thread = the thread that ran
+// Startup), only while the game window has focus. The host owns it: the
+// window never forwards Alt+X to the runtime (remix_ui), whose own shortcut
+// would otherwise toggle the panel again, out of step.
 void pollPanelHotkey() {
   static bool wasDown = false;
   const HWND window = g_window.load();
@@ -174,6 +177,7 @@ void pollPanelHotkey() {
     remix_ui::togglePanel();
   }
   wasDown = down;
+  remix_ui::pollInput();
 }
 
 void setupCamera() {
@@ -218,6 +222,66 @@ void setupCamera() {
   info.pNext = &p;
   info.type = REMIXAPI_CAMERA_TYPE_WORLD;
   g_api.SetupCamera(&info);
+}
+
+template <class F> F remixFunction(const char *name) {
+  return reinterpret_cast<F>(GetProcAddress(GetModuleHandleW(L"remix.dll"), name));
+}
+
+// The runtime's own measurements, every five seconds: the GPU passes of the
+// newest measured frame (when the GPU pass timers are on), the frame's
+// draw and instance counts, uploads, and acceleration structure work.
+void logPerformance() {
+  static const auto breakdown = remixFunction<PFN_remixapi_GetFrameBreakdownEXT>("remixapi_GetFrameBreakdownEXT");
+  static const auto performance = remixFunction<PFN_remixapi_GetFramePerformanceEXT>("remixapi_GetFramePerformanceEXT");
+  static const auto tracing = remixFunction<PFN_remixapi_GetTracingStatisticsEXT>("remixapi_GetTracingStatisticsEXT");
+  static const auto passes = remixFunction<PFN_remixapi_GetGpuPassTimingsEXT>("remixapi_GetGpuPassTimingsEXT");
+  if (breakdown && performance) {
+    remixapi_FrameBreakdownEXT b = {};
+    b.structSize = sizeof(b);
+    remixapi_FramePerformanceEXT p = {};
+    p.structSize = sizeof(p);
+    if (breakdown(&b) == REMIXAPI_ERROR_CODE_SUCCESS && performance(&p) == REMIXAPI_ERROR_CODE_SUCCESS)
+      log("perf: cpu present %.2f ms (record %.2f, geometry %.2f, upload %.2f, accel %.2f, surfaces %.2f, tables %.2f); "
+          "%llu trace instances, %llu surfaces, %llu primary draws; upload %.2f MB, %llu geometry conversions",
+          p.presentMilliseconds, p.recordMilliseconds, p.geometryMilliseconds, p.uploadMilliseconds,
+          p.accelerationMilliseconds, b.traceSurfacesMilliseconds, b.tableMilliseconds,
+          static_cast<unsigned long long>(b.traceInstances), static_cast<unsigned long long>(b.traceSurfaces),
+          static_cast<unsigned long long>(b.primaryDraws), double(p.uploadBytes) / (1 << 20),
+          static_cast<unsigned long long>(p.geometryConversions));
+  }
+  if (tracing) {
+    remixapi_TracingStatisticsEXT t = {};
+    t.structSize = sizeof(t);
+    if (tracing(&t) == REMIXAPI_ERROR_CODE_SUCCESS)
+      log("perf: totals: %llu BLAS builds, %llu refits; static TLAS %llu builds; dynamic TLAS %llu builds, %llu refits "
+          "(reason %u); GPU build %.2f ms, trace %.2f ms",
+          static_cast<unsigned long long>(t.blasBuilds), static_cast<unsigned long long>(t.blasRefits),
+          static_cast<unsigned long long>(t.staticTlasBuilds), static_cast<unsigned long long>(t.dynamicTlasBuilds),
+          static_cast<unsigned long long>(t.dynamicTlasRefits), t.dynamicRebuildReason, t.gpuBuildMilliseconds,
+          t.gpuTraceMilliseconds);
+  }
+  if (passes) {
+    static remixapi_GpuPassTimingsEXT t;
+    std::memset(&t, 0, sizeof(t));
+    t.structSize = sizeof(t);
+    if (passes(&t) != REMIXAPI_ERROR_CODE_SUCCESS || !t.available) {
+      log("perf: GPU pass timers off");
+      return;
+    }
+    std::string line;
+    char item[128];
+    for (uint32_t i = 0; i < t.passCount; ++i) {
+      const auto &pass = t.passes[i];
+      if (pass.selfMilliseconds < 0.25)
+        continue;
+      std::snprintf(item, sizeof(item), "\n    %-56s %6.2f ms (self %6.2f) %ux%u", pass.name, pass.milliseconds,
+                    pass.selfMilliseconds, pass.width, pass.height);
+      line += item;
+    }
+    log("perf: GPU frame %.2f ms (untimed %.2f), render %ux%u, output %ux%u:%s", t.frameMilliseconds,
+        t.untimedMilliseconds, t.renderWidth, t.renderHeight, t.outputWidth, t.outputHeight, line.c_str());
+  }
 }
 
 } // namespace
@@ -297,6 +361,7 @@ void onGamePresent() {
     log("host: frame %llu, camera updates %llu at (%.1f %.1f %.1f) fwd (%.2f %.2f %.2f) fov %.1f; %s",
         static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(cam.updates), cam.position[0],
         cam.position[1], cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2], cam.fovY, world.c_str());
+    logPerformance();
     std::lock_guard<std::mutex> guard(g_statusLock);
     g_status = world;
   }
