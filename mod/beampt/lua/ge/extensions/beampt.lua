@@ -9,6 +9,7 @@ local logTag = 'beampt'
 local port = 47811
 local udp
 local format = string.format
+local vehicles = {} -- id -> state
 
 local function connect()
   if udp then return true end
@@ -66,7 +67,6 @@ end
 -- the bridge; the layer copies them as each message arrives (two vertex
 -- buffers alternate, so a copy never races the next readback).
 local ffi = require('ffi')
-local vehicles = {} -- id -> state
 
 -- Diagnostics into the layer's log (BeamNG buffers its own log file).
 local function diag(msg)
@@ -140,7 +140,7 @@ local function readMesh(id, st, mesh, veh)
   if st.topology ~= topology then
     st.topology = topology
     st.vertices = {ffi.new('float[?]', nv * 3), ffi.new('float[?]', nv * 3)}
-    st.normals = {ffi.new('float[?]', nv * 3), ffi.new('float[?]', nv * 3)}
+    st.normals = M.sendNormals and {ffi.new('float[?]', nv * 3), ffi.new('float[?]', nv * 3)} or nil
     st.uv = ffi.new('float[?]', nv * 2)
     st.indices = ffi.new('uint32_t[?]', ni)
     mesh:indicesGet(st.indices)
@@ -150,7 +150,8 @@ local function readMesh(id, st, mesh, veh)
     sendTopology(id, st, mesh, veh)
   end
   st.slot = 1 - st.slot
-  local v, n = st.vertices[st.slot + 1], st.normals[st.slot + 1]
+  local v = st.vertices[st.slot + 1]
+  local n = st.normals and st.normals[st.slot + 1] or nil
   local trace = (st.seq or 0) < 2
   if trace then diag(format('vehicle %d: reading %d vertices (slot %d)', id, nv, st.slot)) end
   if not mesh:verticesGet(v) then
@@ -160,7 +161,7 @@ local function readMesh(id, st, mesh, veh)
     end
     return
   end
-  local hasNormals = mesh.normalsCount == nv and mesh:normalsGet(n)
+  local hasNormals = M.sendNormals and n and mesh.normalsCount == nv and mesh:normalsGet(n)
   st.seq = st.seq + 1
   -- the vertices are relative to the vehicle position when the readback was requested
   local p = st.requestPosition or veh:getPosition()
@@ -182,12 +183,27 @@ local function readMesh(id, st, mesh, veh)
     diag(format('origin seq %d req %.4f %.4f %.4f now %.4f %.4f %.4f c %.4f %.4f %.4f', st.seq, p.x, p.y, p.z,
       now.x, now.y, now.z, sx / n, -sz / n, sy / n))
   end
-  udp:send(line)
+  M.frameGeometry[#M.frameGeometry + 1] = line
 end
 
-local function updateVehicles()
+-- How often a vehicle's mesh is read back (each a GPU copy of its whole
+-- deformed mesh, which the layer then uploads): the player's vehicle and any
+-- within nearDistance of the camera every frame; others every
+-- distance / farStep frames (at most maxInterval), and no more than
+-- farBudget of those per frame. Placement is not affected: every vehicle's
+-- pose is sent each frame, only deformation and wheel spin update less often.
+M.nearDistance = 25
+M.farStep = 25
+M.maxInterval = 12
+M.farBudget = 2
+M.frame = 0
+
+local function updateVehicles(cx, cy, cz)
   if not GPUMesh or not GPUMesh.bng_getGPUMesh then return end
   local seen = {}
+  M.frame = M.frame + 1
+  local player = be and be.getPlayerVehicleID and be:getPlayerVehicleID(0) or -1
+  local farLeft = M.farBudget
   for _, veh in ipairs(allVehicles()) do
     local id = veh:getID()
     seen[id] = true
@@ -203,23 +219,35 @@ local function updateVehicles()
         f.x, f.y, f.z, u.x, u.y, u.z)
     end
     -- Readbacks pipelined: one started per frame, up to four in flight, each
-    -- with the pose it was requested at; finished ones are read oldest first.
+    -- with the pose it was requested at. Consume at most one ready readback
+    -- per frame so bursts of completions don't starve the next frame into
+    -- half-rate updates (only drop excess if > 2 are already queued and ready).
     st.pending = st.pending or {}
     local pending = st.pending
-    while #pending > 0 and pending[1].request.dataIsReady do
+    while #pending > 2 and pending[1].request.dataIsReady and pending[2].request.dataIsReady and pending[3].request.dataIsReady do
+      table.remove(pending, 1).request:free()
+    end
+    if #pending > 0 and pending[1].request.dataIsReady then
       local r = table.remove(pending, 1)
-      if #pending == 0 or not pending[1].request.dataIsReady then
-        st.requestPosition, st.requestForward, st.requestUp = r.position, r.forward, r.up
-        local ok, err = pcall(readMesh, id, st, r.request, veh)
-        if not ok and not st.warned then
-          st.warned = true
-          diag('vehicle ' .. id .. ' mesh error: ' .. tostring(err))
-        end
+      st.requestPosition, st.requestForward, st.requestUp = r.position, r.forward, r.up
+      local ok, err = pcall(readMesh, id, st, r.request, veh)
+      if not ok and not st.warned then
+        st.warned = true
+        diag('vehicle ' .. id .. ' mesh error: ' .. tostring(err))
       end
       r.request:free()
     end
-    if #pending < 4 then
-      pending[#pending + 1] = {request = GPUMesh.bng_getGPUMesh(id), position = veh:getPosition(),
+    local p = veh:getPosition()
+    local dx, dy, dz = p.x - cx, p.y - cy, p.z - cz
+    local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local near = id == player or distance <= M.nearDistance
+    local due = near or (M.frame >= (st.due or 0) and farLeft > 0)
+    if #pending < 4 and due then
+      if not near then
+        farLeft = farLeft - 1
+        st.due = M.frame + math.min(M.maxInterval, math.max(2, math.floor(distance / M.farStep)))
+      end
+      pending[#pending + 1] = {request = GPUMesh.bng_getGPUMesh(id), position = p,
         forward = veh:getDirectionVector(), up = veh:getDirectionVectorUp()}
     end
   end
@@ -241,7 +269,8 @@ local function onPreRender()
   local up = core_camera.getUp()
   -- BeamNG's fovDeg is vertical.
   M.framePoses = {}
-  local ok2, err = pcall(updateVehicles)
+  M.frameGeometry = {}
+  local ok2, err = pcall(updateVehicles, x, y, z)
   if not ok2 and not M.vehicleError then
     M.vehicleError = true
     diag('vehicles error: ' .. tostring(err))
@@ -252,6 +281,9 @@ local function onPreRender()
   local camera = format('V %.4f %.4f %.4f %.6f %.6f %.6f %.6f %.6f %.6f %.3f', x, y, z, fx, fy, fz, up.x, up.y, up.z,
     core_camera.getFovDeg() or 60)
   udp:send('F\n' .. camera .. (#M.framePoses > 0 and ('\n' .. table.concat(M.framePoses, '\n')) or ''))
+  for i = 1, #M.frameGeometry do
+    udp:send(M.frameGeometry[i])
+  end
 end
 
 M.onExtensionLoaded = onExtensionLoaded
@@ -259,6 +291,8 @@ M.onClientPostStartMission = onClientPostStartMission
 M.onClientEndMission = onClientEndMission
 M.onPreRender = onPreRender
 M.traceOrigin = 0
+M.sendNormals = false
 M.framePoses = {}
+M.frameGeometry = {}
 
 return M

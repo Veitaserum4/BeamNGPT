@@ -126,14 +126,15 @@ uint64_t g_copyFaults = 0;
 // Render-thread state.
 struct Surface {
   uint32_t material;
-  std::vector<uint32_t> remap; // surface vertex -> vehicle vertex
-  std::vector<float> positions, normals;
+  remixapi_MeshHandle mesh = nullptr;
+  uint64_t instance = 0;
+  std::vector<uint32_t> remap;   // surface vertex -> vehicle vertex
+  std::vector<uint32_t> indices; // triangle indices into surface vertices
+  std::vector<float> positions, normals, lastPositions;
 };
 struct Live {
-  remixapi_MeshHandle mesh = nullptr;
   uint64_t topology = 0, geometry = 0, shownGeometry = ~0ull;
   std::vector<Surface> surfaces;
-  uint64_t instance = 0;   // scene instance (identity across frames: motion vectors)
   const Job *builtWith = nullptr; // the job whose finished materials the mesh uses (null: placeholder)
   bool worldSpace = true; // vertices are world positions (else relative to the vehicle position)
   bool decided = false;
@@ -141,6 +142,12 @@ struct Live {
   float forward[3] = {0, -1, 0}, up[3] = {0, 0, 1}; // the shown shape's pose
   float livePosition[3] = {}, liveForward[3] = {0, -1, 0}, liveUp[3] = {0, 0, 1};
   bool hasLive = false;
+  bool hasLastTransform = false;
+  remixapi_Transform lastTransform = {};
+  std::vector<remixapi_InstanceInfo> scratchAddInfos;
+  std::vector<uint64_t> scratchAddHandles;
+  std::vector<remixapi_SceneInstanceChangeEXT> scratchChanges;
+  std::vector<uint64_t> scratchRemovals;
 };
 std::map<int, Live> g_live;
 
@@ -217,15 +224,82 @@ remixapi_MaterialHandle paint(remixapi_Interface &api) {
 
 void destroy(remixapi_Interface &api, Live &live) {
   static const auto remove = nativeFunction<PFN_remixapi_RemoveSceneInstancesEXT>("remixapi_RemoveSceneInstancesEXT");
-  if (live.instance && remove)
-    remove(&live.instance, 1);
-  live.instance = 0;
-  if (live.mesh)
-    api.DestroyMesh(live.mesh);
-  live.mesh = nullptr;
+  live.scratchRemovals.clear();
+  for (Surface &s : live.surfaces) {
+    if (s.instance)
+      live.scratchRemovals.push_back(s.instance);
+    s.instance = 0;
+  }
+  if (!live.scratchRemovals.empty() && remove)
+    remove(live.scratchRemovals.data(), uint32_t(live.scratchRemovals.size()));
+  for (Surface &s : live.surfaces) {
+    if (s.mesh)
+      api.DestroyMesh(s.mesh);
+    s.mesh = nullptr;
+  }
+  live.hasLastTransform = false;
 }
 
-// A mesh with one surface per material, from the vehicle's index ranges.
+// Computes area-weighted smooth unit normals for `s` from `s.positions` and
+// `s.indices` into `s.normals`. Set BEAMPT_ENGINE_NORMALS=1 to keep finite
+// non-zero incoming engine normals where present.
+void resolveSurfaceNormals(const Incoming &in, Surface &s) {
+  static const bool useEngine = envFlag("BEAMPT_ENGINE_NORMALS", false);
+  const size_t n = s.remap.size();
+  s.normals.assign(n * 3, 0.0f);
+  for (size_t t = 0; t + 2 < s.indices.size(); t += 3) {
+    const uint32_t i0 = s.indices[t];
+    const uint32_t i1 = s.indices[t + 1];
+    const uint32_t i2 = s.indices[t + 2];
+    if (i0 >= n || i1 >= n || i2 >= n)
+      continue;
+    const float *p0 = &s.positions[size_t(i0) * 3];
+    const float *p1 = &s.positions[size_t(i1) * 3];
+    const float *p2 = &s.positions[size_t(i2) * 3];
+    const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+    const float fn[3] = {
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    };
+    if (!std::isfinite(fn[0]) || !std::isfinite(fn[1]) || !std::isfinite(fn[2]))
+      continue;
+    for (uint32_t idx : {i0, i1, i2}) {
+      s.normals[size_t(idx) * 3 + 0] += fn[0];
+      s.normals[size_t(idx) * 3 + 1] += fn[1];
+      s.normals[size_t(idx) * 3 + 2] += fn[2];
+    }
+  }
+  for (size_t k = 0; k < n; ++k) {
+    float *dst = &s.normals[k * 3];
+    if (useEngine && in.hasNormals && size_t(s.remap[k]) * 3 + 2 < in.normals.size()) {
+      const float *src = &in.normals[size_t(s.remap[k]) * 3];
+      if (std::isfinite(src[0]) && std::isfinite(src[1]) && std::isfinite(src[2])) {
+        const float elen = std::sqrt(src[0] * src[0] + src[1] * src[1] + src[2] * src[2]);
+        if (elen > 1e-12f) {
+          dst[0] = src[0] / elen;
+          dst[1] = src[1] / elen;
+          dst[2] = src[2] / elen;
+          continue;
+        }
+      }
+    }
+    const float len = std::sqrt(dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2]);
+    if (std::isfinite(len) && len > 1e-12f) {
+      dst[0] /= len;
+      dst[1] /= len;
+      dst[2] /= len;
+    } else {
+      dst[0] = 0.0f;
+      dst[1] = 0.0f;
+      dst[2] = 1.0f;
+    }
+  }
+}
+
+// One independent mesh per material surface so spinning wheels or deforming
+// panels do not force BLAS refits/rebuilds on rigid body/interior surfaces.
 bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
   destroy(api, live);
   live.surfaces.clear();
@@ -261,68 +335,66 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
   }
   if (dropped)
     log("vehicles: vehicle %d: %llu duplicate triangles dropped", id, static_cast<unsigned long long>(dropped));
-  std::vector<std::vector<remixapi_HardcodedVertex>> vertices;
-  std::vector<std::vector<uint32_t>> indices;
   for (auto &[material, list] : trianglesByMaterial) {
     if (list.empty())
       continue;
     Surface s;
     s.material = material;
     std::unordered_map<uint32_t, uint32_t> local;
-    std::vector<uint32_t> idx;
-    idx.reserve(list.size());
+    s.indices.reserve(list.size());
     for (uint32_t v : list) {
       if (v >= in.vertexCount)
         v = 0;
       auto [it, added] = local.try_emplace(v, uint32_t(s.remap.size()));
       if (added)
         s.remap.push_back(v);
-      idx.push_back(it->second);
+      s.indices.push_back(it->second);
     }
-    std::vector<remixapi_HardcodedVertex> verts(s.remap.size());
+    s.positions.resize(s.remap.size() * 3);
+    for (size_t k = 0; k < s.remap.size(); ++k)
+      std::memcpy(&s.positions[k * 3], &in.positions[size_t(s.remap[k]) * 3], 3 * sizeof(float));
+    s.lastPositions = s.positions;
+    resolveSurfaceNormals(in, s);
+    live.surfaces.push_back(std::move(s));
+  }
+  if (live.surfaces.empty())
+    return false;
+  std::vector<remixapi_HardcodedVertex> verts;
+  for (size_t i = 0; i < live.surfaces.size(); ++i) {
+    Surface &s = live.surfaces[i];
+    verts.resize(s.remap.size());
     for (size_t k = 0; k < s.remap.size(); ++k) {
       const uint32_t v = s.remap[k];
       remixapi_HardcodedVertex &hv = verts[k];
       hv = {};
-      std::memcpy(hv.position, &in.positions[size_t(v) * 3], sizeof(hv.position));
-      if (in.hasNormals)
-        std::memcpy(hv.normal, &in.normals[size_t(v) * 3], sizeof(hv.normal));
-      else
-        hv.normal[2] = 1;
+      std::memcpy(hv.position, &s.positions[k * 3], sizeof(hv.position));
+      std::memcpy(hv.normal, &s.normals[k * 3], sizeof(hv.normal));
       if (in.texcoords.size() >= size_t(in.vertexCount) * 2)
         std::memcpy(hv.texcoord, &in.texcoords[size_t(v) * 2], sizeof(hv.texcoord));
       hv.color = 0xFFFFFFFF;
     }
-    s.positions.resize(s.remap.size() * 3);
-    s.normals.resize(s.remap.size() * 3);
-    live.surfaces.push_back(std::move(s));
-    vertices.push_back(std::move(verts));
-    indices.push_back(std::move(idx));
-  }
-  if (live.surfaces.empty())
-    return false;
-  std::vector<remixapi_MeshInfoSurfaceTriangles> surfaces(live.surfaces.size());
-  for (size_t i = 0; i < surfaces.size(); ++i) {
-    surfaces[i] = {};
-    surfaces[i].vertices_values = vertices[i].data();
-    surfaces[i].vertices_count = vertices[i].size();
-    surfaces[i].indices_values = indices[i].data();
-    surfaces[i].indices_count = indices[i].size();
+    remixapi_MeshInfoSurfaceTriangles surf = {};
+    surf.vertices_values = verts.data();
+    surf.vertices_count = verts.size();
+    surf.indices_values = s.indices.data();
+    surf.indices_count = s.indices.size();
     remixapi_MaterialHandle m = nullptr;
-    if (in.job && in.job->done && live.surfaces[i].material < in.job->byMaterialId.size())
-      if (const uint64_t hash = in.job->byMaterialId[live.surfaces[i].material])
+    if (in.job && in.job->done && s.material < in.job->byMaterialId.size())
+      if (const uint64_t hash = in.job->byMaterialId[s.material])
         m = g_cache.material(hash);
-    surfaces[i].material = m ? m : paint(api);
-  }
-  remixapi_MeshInfo info = {};
-  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
-  info.hash = 0x56454800000000ull ^ (uint64_t(uint32_t(id)) << 16) ^ in.topology;
-  info.surfaces_values = surfaces.data();
-  info.surfaces_count = uint32_t(surfaces.size());
-  if (api.CreateMesh(&info, &live.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
-    live.mesh = nullptr;
-    log("vehicles: CreateMesh failed for vehicle %d", id);
-    return false;
+    surf.material = m ? m : paint(api);
+    remixapi_MeshInfo info = {};
+    info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+    info.hash = 0x56454800000000ull ^ (uint64_t(uint32_t(id)) * 0x9E3779B97F4A7C15ull) ^
+                (uint64_t(i) * 0xBF58476D1CE4E5B9ull) ^ in.topology;
+    info.surfaces_values = &surf;
+    info.surfaces_count = 1;
+    if (api.CreateMesh(&info, &s.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
+      s.mesh = nullptr;
+      destroy(api, live);
+      log("vehicles: CreateMesh failed for vehicle %d surface %zu", id, i);
+      return false;
+    }
   }
   ++g_rebuilds;
   if (live.builtWith) {
@@ -332,7 +404,7 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
     std::vector<uint32_t> selfDuplicates(live.surfaces.size(), 0);
     for (size_t i = 0; i < live.surfaces.size(); ++i) {
       const auto &s = live.surfaces[i];
-      const auto &idx = indices[i];
+      const auto &idx = s.indices;
       for (size_t t = 0; t + 2 < idx.size(); t += 3) {
         float c[3] = {};
         for (int k = 0; k < 3; ++k)
@@ -365,7 +437,7 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
       const bool resolved = mid < in.job->byMaterialId.size() && in.job->byMaterialId[mid];
       log("vehicles:   surface %zu: material %u %s%s, %zu triangles", i, mid,
           mid < in.materialNames.size() ? in.materialNames[mid].c_str() : "?", resolved ? "" : " (unresolved)",
-          indices[i].size() / 3);
+          live.surfaces[i].indices.size() / 3);
     }
   }
   log("vehicles: vehicle %d (%s): %u vertices, %u indices, %zu primitives, %zu materials -> %zu surfaces", id,
@@ -378,21 +450,41 @@ void updateVertices(remixapi_Interface &api, Live &live, const Incoming &in) {
   static const auto updateMesh = nativeFunction<PFN_remixapi_UpdateMeshVerticesEXT>("remixapi_UpdateMeshVerticesEXT");
   if (!updateMesh)
     return;
-  std::vector<remixapi_MeshVerticesEXT> updates(live.surfaces.size());
-  for (size_t i = 0; i < live.surfaces.size(); ++i) {
-    Surface &s = live.surfaces[i];
+  static const float epsSq = [] {
+    char v[32];
+    const float e = GetEnvironmentVariableA("BEAMPT_VEHICLE_EPSILON", v, sizeof(v)) ? std::strtof(v, nullptr) : 1e-4f;
+    return e > 0 ? e * e : 0.0f;
+  }();
+  bool anyUpdated = false;
+  for (Surface &s : live.surfaces) {
+    if (!s.mesh)
+      continue;
+    bool dirty = false;
     for (size_t k = 0; k < s.remap.size(); ++k) {
-      std::memcpy(&s.positions[k * 3], &in.positions[size_t(s.remap[k]) * 3], 3 * sizeof(float));
-      if (in.hasNormals)
-        std::memcpy(&s.normals[k * 3], &in.normals[size_t(s.remap[k]) * 3], 3 * sizeof(float));
+      const float *src = &in.positions[size_t(s.remap[k]) * 3];
+      const float *prev = &s.lastPositions[k * 3];
+      const float dx = src[0] - prev[0], dy = src[1] - prev[1], dz = src[2] - prev[2];
+      if (dx * dx + dy * dy + dz * dz > epsSq) {
+        dirty = true;
+        break;
+      }
     }
-    updates[i] = {uint32_t(i), uint32_t(s.remap.size()), s.positions.data(), in.hasNormals ? s.normals.data() : nullptr,
-                  nullptr};
+    if (!dirty)
+      continue;
+    for (size_t k = 0; k < s.remap.size(); ++k) {
+      const float *src = &in.positions[size_t(s.remap[k]) * 3];
+      std::memcpy(&s.positions[k * 3], src, 3 * sizeof(float));
+      std::memcpy(&s.lastPositions[k * 3], src, 3 * sizeof(float));
+    }
+    resolveSurfaceNormals(in, s);
+    const remixapi_MeshVerticesEXT u = {0, uint32_t(s.remap.size()), s.positions.data(), s.normals.data(), nullptr};
+    if (updateMesh(s.mesh, 1, &u) == REMIXAPI_ERROR_CODE_SUCCESS)
+      anyUpdated = true;
+    else if (++g_updateFailures <= 5)
+      log("vehicles: UpdateMeshVerticesEXT failed");
   }
-  if (updateMesh(live.mesh, uint32_t(updates.size()), updates.data()) == REMIXAPI_ERROR_CODE_SUCCESS)
+  if (anyUpdated)
     ++g_updates;
-  else if (++g_updateFailures <= 5)
-    log("vehicles: UpdateMeshVerticesEXT failed");
 }
 
 } // namespace
@@ -529,7 +621,7 @@ void update(remixapi_Interface &api) {
       std::lock_guard<std::mutex> jg(in.job->lock);
       materialsReady = in.job->queue.empty();
     }
-    if (live.topology != in.topology || !live.mesh || materialsReady) {
+    if (live.topology != in.topology || live.surfaces.empty() || materialsReady) {
       if (!build(api, id, live, in)) {
         live.topology = in.topology; // do not retry every frame
         continue;
@@ -570,12 +662,9 @@ void update(remixapi_Interface &api) {
     std::memcpy(live.liveUp, in.liveUp, sizeof(live.liveUp));
   }
   for (auto &[id, live] : g_live) {
-    if (!live.mesh)
+    if (live.surfaces.empty())
       continue;
-    remixapi_InstanceInfo inst = {};
-    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
-    inst.mesh = live.mesh;
-    inst.transform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    remixapi_Transform xform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
     static const bool rotate = envFlag("BEAMPT_VEHICLE_ROTATE", false);
     if (!live.worldSpace && !rotate) {
       // The GPU mesh is Y up (BeamNG's glTF exporter writes it unconverted):
@@ -603,8 +692,8 @@ void update(remixapi_Interface &api) {
       }
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c)
-          inst.transform.matrix[r][c] = rot[r][c];
-        inst.transform.matrix[r][3] = pos[r];
+          xform.matrix[r][c] = rot[r][c];
+        xform.matrix[r][3] = pos[r];
       }
     } else if (!live.worldSpace) {
       // Experiment: the vehicle's frame (BeamNG vehicles face -Y, Z up; X = Y x Z).
@@ -612,29 +701,64 @@ void update(remixapi_Interface &api) {
       const float *z = live.up;
       const float x[3] = {y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]};
       for (int r = 0; r < 3; ++r) {
-        inst.transform.matrix[r][0] = x[r];
-        inst.transform.matrix[r][1] = y[r];
-        inst.transform.matrix[r][2] = z[r];
-        inst.transform.matrix[r][3] = live.position[r];
+        xform.matrix[r][0] = x[r];
+        xform.matrix[r][1] = y[r];
+        xform.matrix[r][2] = z[r];
+        xform.matrix[r][3] = live.position[r];
       }
     }
-    inst.doubleSided = true;
     static const auto add = nativeFunction<PFN_remixapi_AddSceneInstancesEXT>("remixapi_AddSceneInstancesEXT");
     static const auto change = nativeFunction<PFN_remixapi_ChangeSceneInstancesEXT>("remixapi_ChangeSceneInstancesEXT");
     if (!add || !change) {
-      api.DrawInstance(&inst);
+      for (const Surface &s : live.surfaces) {
+        if (!s.mesh)
+          continue;
+        remixapi_InstanceInfo inst = {};
+        inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        inst.mesh = s.mesh;
+        inst.transform = xform;
+        inst.doubleSided = true;
+        api.DrawInstance(&inst);
+      }
       continue;
     }
-    if (!live.instance) {
-      if (add(&inst, 1, &live.instance) != REMIXAPI_ERROR_CODE_SUCCESS)
-        live.instance = 0;
-    } else {
-      remixapi_SceneInstanceChangeEXT c = {};
-      c.instance = live.instance;
-      c.fields = REMIXAPI_SCENE_INSTANCE_TRANSFORM_EXT;
-      c.transform = inst.transform;
-      change(&c, 1);
+    const bool xformChanged =
+        !live.hasLastTransform || std::memcmp(&xform, &live.lastTransform, sizeof(xform)) != 0;
+    live.scratchAddInfos.clear();
+    live.scratchChanges.clear();
+    std::vector<size_t> addIndices;
+    for (size_t i = 0; i < live.surfaces.size(); ++i) {
+      const Surface &s = live.surfaces[i];
+      if (!s.mesh)
+        continue;
+      if (!s.instance) {
+        remixapi_InstanceInfo inst = {};
+        inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        inst.mesh = s.mesh;
+        inst.transform = xform;
+        inst.doubleSided = true;
+        live.scratchAddInfos.push_back(inst);
+        addIndices.push_back(i);
+      } else if (xformChanged) {
+        remixapi_SceneInstanceChangeEXT c = {};
+        c.instance = s.instance;
+        c.fields = REMIXAPI_SCENE_INSTANCE_TRANSFORM_EXT;
+        c.transform = xform;
+        live.scratchChanges.push_back(c);
+      }
     }
+    if (!live.scratchAddInfos.empty()) {
+      live.scratchAddHandles.assign(live.scratchAddInfos.size(), 0);
+      if (add(live.scratchAddInfos.data(), uint32_t(live.scratchAddInfos.size()), live.scratchAddHandles.data()) ==
+          REMIXAPI_ERROR_CODE_SUCCESS) {
+        for (size_t j = 0; j < addIndices.size(); ++j)
+          live.surfaces[addIndices[j]].instance = live.scratchAddHandles[j];
+      }
+    }
+    if (!live.scratchChanges.empty())
+      change(live.scratchChanges.data(), uint32_t(live.scratchChanges.size()));
+    live.lastTransform = xform;
+    live.hasLastTransform = true;
   }
 }
 
