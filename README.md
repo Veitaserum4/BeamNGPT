@@ -2,9 +2,7 @@
 
 [![Build](https://github.com/Veitaserum4/BeamNGPT/actions/workflows/build.yml/badge.svg)](https://github.com/Veitaserum4/BeamNGPT/actions/workflows/build.yml)
 
-BeamNG.drive rendered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix), in the
-manner of SourcePT. The game runs on its Vulkan renderer (`-gfx vk`) with its own draws dropped. The
-current level is read from its files and path traced. Vehicles come from the engine's deformed mesh
+BeamNG.drive rendered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix).
 each frame, and the game's UI is composited on top.
 
 What is drawn:
@@ -19,44 +17,6 @@ What is drawn:
   - their lights: glowing lamps (the game's own material switches) and the headlight, brake,
     reverse and indicator light sources, with BeamNG's beam patterns (light cookies).
 - **The UI:** the game's CEF UI, composited over the path-traced frame.
-
-## How it works
-
-- **`src/layer`**: `VK_LAYER_BEAMPT_openremix`, an explicit Vulkan layer.
-  - It moves each game surface onto its own hidden window, so the game window's swapchain belongs
-    to OpenRemix.
-  - It drops every draw the game records, unless `BEAMPT_GAME_DRAWS=1` is set. Compute dispatches
-    keep running by default: BeamNG deforms its vehicles (GPU flexbodies) in compute, and BeamPT
-    reads their output. `BEAMPT_DROP_DISPATCHES=1` drops those too.
-  - It runs an OpenRemix frame after each game present.
-  - OpenRemix's own Vulkan instance ("Remix Shell") passes through untouched.
-- **`src/layer/ui_capture`**: the game UI.
-  - CEF paints into linear-tiled BGRA images that the CPU writes, and BeamNG copies the dirty
-    rectangles into its UI image.
-  - The layer reads those rectangles from the mapped source images, and the host composites the
-    result with OpenRemix's UI draw list (premultiplied alpha).
-- **`src/level`**: the level reader. It is CPU only, the counterpart of SourcePT's `bsp_world`. It
-  covers:
-  - the zip/loose virtual file system, including `.link` redirects;
-  - `items.level.json` trees, with prefabs in both `.prefab.json` and TorqueScript form;
-  - `.ter` terrain heightmaps (versions 7 to 9);
-  - COLLADA shapes with their detail levels;
-  - water objects;
-  - `*.materials.json`, with DDS (BC1 to BC7) and PNG/JPG textures.
-- **`src/host`**: the OpenRemix side.
-  - It starts the runtime on the game window, and restarts it if that window is destroyed.
-  - `level_world` reads the level on a worker thread. The render thread then creates textures,
-    materials, meshes and scene instances within a per-frame budget.
-  - `vehicles` builds each vehicle from the engine's mesh readback. It updates the vertices as the
-    vehicle deforms, switches lamp materials as the game does, and draws the lit light props.
-  - `sky` maps the game's sun, moon and weather onto the NUMOS sky.
-- **`mod/beampt`**: the Lua side.
-  - **`lua/ge/extensions/beampt.lua`**: the GE bridge. BeamNG sandboxes LuaJIT's FFI, so it sends
-    UDP datagrams to `127.0.0.1:47811`. Each frame it sends the camera, the sky and the vehicles'
-    poses and lights; it also sends the level's start and end, and the vehicle meshes (their
-    addresses, which the layer copies in process). The protocol is in `src/host/bridge_udp.h`.
-  - **`lua/vehicle/extensions/beamptLights.lua`**: loaded into each vehicle. It reports which light
-    props are lit.
 
 ## Requirements
 
