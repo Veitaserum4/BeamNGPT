@@ -21,12 +21,27 @@ struct Material {
   bool alphaTest = false;
   int alphaRef = 127;
   bool translucent = false;
+  std::string translucentBlendOp;
   bool doubleSided = false;
   bool vertColor = false;
   bool instanceDiffuse = false; // a stage takes the vehicle's paint colour (instanceDiffuse / colour palette)
   bool version15 = false; // PBR (v1.5) rather than the legacy diffuse/specular model
   bool terrain = false;
   float terrainTexSize = 2; // TerrainMaterial: metres per base texture repeat
+  // TerrainMaterial (v1.5): each map (base colour, normal, roughness, height)
+  // is a base texture covering baseSize metres, plus a macro and a detail
+  // texture repeated every macroSize / detailSize metres whose (value x 2 - 1)
+  // x strength BeamNG adds to the base (normals: lerps toward), the strength
+  // going from [0] near the camera to [1] far over macroDistances /
+  // detailDistances (shaders/common/terrain/terrain.h.hlsl calculateStrenth).
+  struct TerrainMap {
+    std::string base, macro, detail;
+    float baseSize = 0, macroSize = 60, detailSize = 2;
+    float macroStrength[2] = {0, 0}, detailStrength[2] = {0, 0};
+  };
+  TerrainMap terrainColor, terrainNormal, terrainRoughness, terrainHeight;
+  float detailDistances[4] = {0, 0, 50, 100}, macroDistances[4] = {0, 10, 100, 1000};
+  float detailDistAtten[2] = {0, 0}, macroDistAtten[2] = {0, 0};
 };
 
 class Library {

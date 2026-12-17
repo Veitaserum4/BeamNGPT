@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -39,6 +41,9 @@ struct MeshItem {
   std::vector<uint64_t> materialHashes; // per surface (0: fallback)
   std::vector<scene::Transform> instances;
   bool doubleSided = true;
+  // A terrain layer's sheets over the layers below (terrain::Chunk::overlays):
+  // blended by their coverage, as SourcePT draws a displacement's second layer.
+  bool terrainOverlay = false;
 };
 struct SunItem {
   float direction[3], radiance[3];
@@ -167,20 +172,66 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
       log("world: terrain %s: %s", t.file.c_str(), error.c_str());
       continue;
     }
-    for (auto &chunk : terrain::build(field, t, 64, 1)) {
-      MeshItem item;
-      item.hash = fnv(t.file + "#chunk" + std::to_string(chunkIndex++));
-      const materials::Material *tm = library.findTerrain(chunk.surface.material);
-      const float repeat = tm && tm->terrainTexSize > 0 ? tm->terrainTexSize : 2.0f;
-      for (auto &v : chunk.surface.vertices) {
-        v.uv[0] /= repeat;
-        v.uv[1] /= repeat;
+    // Simplified to within BEAMPT_TERRAIN_ERROR metres (0: every sample).
+    static const float terrainError = [] {
+      char v[16];
+      return GetEnvironmentVariableA("BEAMPT_TERRAIN_ERROR", v, sizeof(v)) ? float(std::atof(v)) : 0.02f;
+    }();
+    const auto started = std::chrono::steady_clock::now();
+    // Layers blended as BeamNG blends them (BEAMPT_TERRAIN_BLEND=0: a layer a
+    // triangle).
+    static const bool blend = [] {
+      char v[8];
+      return !(GetEnvironmentVariableA("BEAMPT_TERRAIN_BLEND", v, sizeof(v)) && v[0] == '0');
+    }();
+    auto chunks = terrain::build(field, t, 64, 1, terrainError, blend);
+    size_t terrainTriangles = 0, overlayTriangles = 0;
+    for (const auto &chunk : chunks) {
+      for (const auto &surface : chunk.surfaces)
+        terrainTriangles += surface.indices.size() / 3;
+      for (const auto &surface : chunk.overlays)
+        overlayTriangles += surface.indices.size() / 3;
+    }
+    log("world: terrain %s: %u samples a side, %zu triangles in %zu chunks, %zu in layer sheets (error %.3f m, "
+        "%.0f ms)",
+        t.file.c_str(), field.size, terrainTriangles, chunks.size(), overlayTriangles, terrainError,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+    // The layers' materials (textures baked from their detail maps).
+    std::unordered_map<std::string, assets::TerrainLayer> layerByName;
+    {
+      const auto layers = preparer.terrainLayers(field, t);
+      const auto &names = field.materials.empty() ? t.materials : field.materials;
+      for (size_t i = 0; i < layers.size() && i < names.size(); ++i)
+        layerByName.emplace(names[i], layers[i]);
+    }
+    for (auto &chunk : chunks) {
+      const std::string name = t.file + "#chunk" + std::to_string(chunkIndex++);
+      // A surface per layer, its coordinates in its layer's repeats
+      // (assets::Preparer::terrainLayers); the sheets after the opaque ones.
+      for (const bool overlay : {false, true}) {
+        auto &surfaces = overlay ? chunk.overlays : chunk.surfaces;
+        if (surfaces.empty())
+          continue;
+        MeshItem item;
+        item.hash = fnv(overlay ? name + "#layers" : name);
+        item.terrainOverlay = overlay;
+        for (auto &surface : surfaces) {
+          const auto found = layerByName.find(surface.material);
+          const assets::TerrainLayer layer = found != layerByName.end() ? found->second : assets::TerrainLayer{};
+          if (overlay && !layer.overlay)
+            continue;
+          for (auto &v : surface.vertices) {
+            v.uv[0] /= layer.metresPerUv;
+            v.uv[1] /= layer.metresPerUv;
+          }
+          item.materialHashes.push_back(overlay ? layer.overlay : layer.material);
+          item.surfaces.push_back(std::move(surface));
+        }
+        if (item.surfaces.empty())
+          continue;
+        item.instances.push_back(scene::Transform{});
+        push(*shared, std::move(item));
       }
-      item.materialHashes.push_back(material(chunk.surface.material, true));
-      item.surfaces.push_back(std::move(chunk.surface));
-      item.instances.push_back(scene::Transform{});
-      item.doubleSided = false;
-      push(*shared, std::move(item));
     }
   }
   // Ground planes: a large quad at the plane's height.
@@ -204,7 +255,6 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     item.materialHashes.push_back(material(g.material, false));
     item.surfaces.push_back(std::move(s));
     item.instances.push_back(scene::Transform{});
-    item.doubleSided = false;
     push(*shared, std::move(item));
   }
   // Static shapes: one mesh per unique shape, an instance per TSStatic.
@@ -218,6 +268,69 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
   }
   size_t loaded = 0, failed = 0;
   uint64_t triangles = 0;
+  // Small shapes (BEAMPT_BAKE_TRIANGLES or fewer triangles; 0: none) are
+  // baked into one mesh per 128 m cell, a surface per material: gridmap_v2
+  // places thousands of 4 m cubes, each instance of which would be a
+  // G-buffer draw per material. Larger shapes stay instanced and share their
+  // geometry.
+  static const uint32_t bakeLimit = [] {
+    char v[16];
+    return GetEnvironmentVariableA("BEAMPT_BAKE_TRIANGLES", v, sizeof(v)) ? uint32_t(std::atoi(v)) : 1000u;
+  }();
+  constexpr float bakeCell = 128;
+  struct Cell {
+    std::vector<uint64_t> materials; // in first-use order
+    std::unordered_map<uint64_t, mesh::Surface> surfaces;
+  };
+  std::map<std::pair<int32_t, int32_t>, Cell> cells;
+  size_t bakedInstances = 0;
+  auto bake = [&](const shape::Shape &shape, const std::vector<uint64_t> &hashes,
+                  const std::vector<scene::Transform> &instances) {
+    for (const auto &t : instances) {
+      const auto key = std::make_pair(int32_t(std::floor(t.m[0][3] / bakeCell)), int32_t(std::floor(t.m[1][3] / bakeCell)));
+      Cell &cell = cells[key];
+      // Normals by the inverse transpose of the linear part; a mirroring
+      // transform reverses the winding, which is restored.
+      const float(*m)[4] = t.m;
+      float cof[3][3];
+      for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) {
+          const int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+          cof[r][c] = m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1];
+        }
+      const float det = m[0][0] * cof[0][0] + m[0][1] * cof[0][1] + m[0][2] * cof[0][2];
+      ++bakedInstances;
+      for (size_t i = 0; i < shape.surfaces.size(); ++i) {
+        const auto &src = shape.surfaces[i];
+        auto [found, added] = cell.surfaces.try_emplace(hashes[i]);
+        if (added)
+          cell.materials.push_back(hashes[i]);
+        mesh::Surface &dst = found->second;
+        if (added)
+          dst.material = src.material;
+        const uint32_t base = uint32_t(dst.vertices.size());
+        for (const auto &v : src.vertices) {
+          mesh::Vertex w = v;
+          t.apply(v.position, w.position);
+          // cof is the inverse transpose times det: its sign keeps normals outward.
+          float n[3];
+          for (int r = 0; r < 3; ++r)
+            n[r] = (cof[r][0] * v.normal[0] + cof[r][1] * v.normal[1] + cof[r][2] * v.normal[2]) * (det < 0 ? -1.f : 1.f);
+          const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+          for (int r = 0; r < 3; ++r)
+            w.normal[r] = len > 0 ? n[r] / len : v.normal[r];
+          dst.vertices.push_back(w);
+        }
+        for (size_t k = 0; k + 2 < src.indices.size(); k += 3) {
+          const uint32_t a = base + src.indices[k], b = base + src.indices[k + 1], c = base + src.indices[k + 2];
+          if (det < 0)
+            dst.indices.insert(dst.indices.end(), {a, c, b});
+          else
+            dst.indices.insert(dst.indices.end(), {a, b, c});
+        }
+      }
+    }
+  };
   for (const auto &path : order) {
     if (cancelled(generation))
       return;
@@ -234,13 +347,34 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     for (auto &surf : shape.surfaces)
       item.materialHashes.push_back(material(surf.material, false));
     triangles += uint64_t(shape.triangles) * byShape[path].size();
-    item.surfaces = std::move(shape.surfaces);
-    item.instances = std::move(byShape[path]);
-    push(*shared, std::move(item));
+    if (shape.triangles <= bakeLimit) {
+      bake(shape, item.materialHashes, byShape[path]);
+    } else {
+      item.surfaces = std::move(shape.surfaces);
+      item.instances = std::move(byShape[path]);
+      push(*shared, std::move(item));
+    }
     if (++loaded % 100 == 0)
       setStatus(*shared, "level " + level.name + ": " + std::to_string(loaded) + "/" + std::to_string(order.size()) +
                              " shapes read");
   }
+  size_t bakedSurfaces = 0;
+  for (auto &[key, cell] : cells) {
+    if (cancelled(generation))
+      return;
+    MeshItem item;
+    item.hash = fnv(levelDir + "#cell" + std::to_string(key.first) + "," + std::to_string(key.second));
+    for (uint64_t hash : cell.materials) {
+      item.materialHashes.push_back(hash);
+      item.surfaces.push_back(std::move(cell.surfaces[hash]));
+    }
+    bakedSurfaces += item.surfaces.size();
+    item.instances.push_back(scene::Transform{});
+    push(*shared, std::move(item));
+  }
+  if (bakedInstances)
+    log("world: %zu instances of shapes up to %u triangles baked into %zu cells of %.0f m (%zu surfaces)",
+        bakedInstances, bakeLimit, cells.size(), bakeCell, bakedSurfaces);
   char line[256];
   std::snprintf(line, sizeof(line),
                 "level %s read in %.1f s: %zu shapes (%zu failed), %zu statics, %llu instanced triangles, "
@@ -295,6 +429,15 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
     log("world: remix.dll has no remixapi_AddSceneInstancesEXT");
     return;
   }
+  remixapi_InstanceInfoBlendEXT overlayBlend = {};
+  overlayBlend.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
+  overlayBlend.alphaTestCompareOp = 7;
+  overlayBlend.alphaBlendEnabled = 1;
+  overlayBlend.srcColorBlendFactor = overlayBlend.srcAlphaBlendFactor = 6; // SRC_ALPHA
+  overlayBlend.dstColorBlendFactor = overlayBlend.dstAlphaBlendFactor = 7; // ONE_MINUS_SRC_ALPHA
+  overlayBlend.writeMask = 15;
+  overlayBlend.textureAlphaOperation = 1; // select argument 1: constant 1 (no texture, no vertex alpha)
+  overlayBlend.textureAlphaArg1Source = 0;
   std::vector<remixapi_InstanceInfo> infos(m.instances.size());
   for (size_t i = 0; i < m.instances.size(); ++i) {
     remixapi_InstanceInfo &inst = infos[i];
@@ -303,6 +446,12 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
     inst.mesh = mesh;
     std::memcpy(inst.transform.matrix, m.instances[i].m, sizeof(inst.transform.matrix));
     inst.doubleSided = m.doubleSided;
+    if (m.terrainOverlay) {
+      // Coverage: the material's alone (its modulation's alpha shaped by its
+      // blend mask), blended over what is below.
+      inst.pNext = &overlayBlend;
+      inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC | REMIXAPI_INSTANCE_CATEGORY_BIT_TERRAIN;
+    }
   }
   std::vector<uint64_t> handles(infos.size());
   if (add(infos.data(), uint32_t(infos.size()), handles.data()) == REMIXAPI_ERROR_CODE_SUCCESS)

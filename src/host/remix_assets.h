@@ -5,10 +5,13 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <remix/remix_c.h>
 
 #include "level/materials.h"
+#include "level/scene.h"
+#include "level/terrain.h"
 #include "level/vfs.h"
 
 // BeamNG materials as Remix textures and materials, shared by the level and
@@ -30,6 +33,24 @@ struct MaterialData {
   uint64_t albedo = 0, normal = 0, roughness = 0, metallic = 0, emissive = 0; // texture hashes (0: none)
   bool alphaFromAlbedo = false;
   float tint[3] = {1, 1, 1}; // multiplies the albedo (vehicle paint)
+  // remixapi_MaterialColorModulationEXT: a texture the colour is multiplied
+  // by, at the mesh's coordinates through modulationTransform (rows u and v
+  // of (u, v, 1)); terrain layers: the layer's colour across the terrain, its
+  // alpha where the layer is.
+  uint64_t modulation = 0;
+  float modulationTransform[2][3] = {{1, 0, 0}, {0, 1, 0}};
+  // remixapi_MaterialBlendModulationEXT (a terrain layer's sheet over the
+  // layers below it): the mask at the mesh's coordinates times blendMaskScale.
+  uint64_t blendMask = 0;
+  float blendMaskScale = 1;
+};
+
+// A terrain layer's materials (opaque: where it is the lowest layer; overlay:
+// its sheet over lower layers) and the metres one unit of its mesh's texture
+// coordinates spans (its detail maps' repeat).
+struct TerrainLayer {
+  uint64_t material = 0, overlay = 0;
+  float metresPerUv = 2;
 };
 
 // Worker thread. Each texture and material is emitted once.
@@ -44,6 +65,8 @@ public:
   // variants of one material (a vehicle's paint); tint multiplies the albedo
   // of materials painted with the vehicle colour. 0 when unknown.
   uint64_t material(const std::string &name, bool terrain, uint64_t salt = 0, const float *paint = nullptr);
+  // A terrain's layers (by layer index; see terrainLayers in the .cpp).
+  std::vector<TerrainLayer> terrainLayers(const terrain::HeightField &field, const scene::Terrain &placement);
   size_t textureCount() const { return m_textures.size(); }
   size_t materialCount() const { return m_materials.size(); }
 

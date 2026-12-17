@@ -1,9 +1,11 @@
 // Level reader tests against the installed game's smallgrid and gridmap_v2.
 //   level_tests <BeamNG install dir>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 #include "level/json.h"
 #include "level/materials.h"
@@ -22,6 +24,145 @@ static int g_failures = 0;
       ++g_failures;                                                                                                    \
     }                                                                                                                  \
   } while (0)
+
+// The simplified terrain (terrain::build with maxError): every edge inside
+// the terrain is shared by exactly two triangles across all chunks (no cracks
+// or T-junctions), every sample lies near the surface (within 2 maxError), and it
+// has far fewer triangles than the full grid.
+// Blended layers: the same opaque triangles; every sheet triangle lies on an
+// opaque one of a lower layer, and its layer's coverage is above zero at one
+// of the samples it spans.
+static void terrainBlendTests(const terrain::HeightField &field, const scene::Terrain &t) {
+  const auto plain = terrain::build(field, t, 64, 1, 0.02f);
+  const auto blended = terrain::build(field, t, 64, 1, 0.02f, true);
+  CHECK(plain.size() == blended.size());
+  auto layerOf = [&](const std::string &name) {
+    for (size_t i = 0; i < field.materials.size(); ++i)
+      if (field.materials[i] == name)
+        return int(i);
+    return -1;
+  };
+  auto keyOf = [&](const mesh::Surface &s, size_t i) {
+    uint64_t k[3];
+    for (int c = 0; c < 3; ++c) {
+      const auto &v = s.vertices[s.indices[i + c]];
+      k[c] = uint64_t(std::lround((v.position[1] - t.position[1]) / t.squareSize)) << 32 |
+             uint64_t(std::lround((v.position[0] - t.position[0]) / t.squareSize));
+    }
+    std::sort(k, k + 3);
+    return k[0] * 0x9E3779B97F4A7C15ull ^ k[1] * 0xC2B2AE3D27D4EB4Full ^ k[2];
+  };
+  size_t opaqueTriangles = 0, plainTriangles = 0, sheetTriangles = 0, orphans = 0, notAbove = 0, uncovered = 0;
+  for (size_t c = 0; c < blended.size(); ++c) {
+    for (const auto &s : plain[c].surfaces)
+      plainTriangles += s.indices.size() / 3;
+    std::unordered_map<uint64_t, int> opaque;
+    for (const auto &s : blended[c].surfaces)
+      for (size_t i = 0; i + 2 < s.indices.size(); i += 3, ++opaqueTriangles)
+        opaque[keyOf(s, i)] = layerOf(s.material);
+    int previous = -1;
+    for (const auto &s : blended[c].overlays) {
+      const int layer = layerOf(s.material);
+      CHECK(layer > previous); // ascending
+      previous = layer;
+      for (size_t i = 0; i + 2 < s.indices.size(); i += 3, ++sheetTriangles) {
+        const auto found = opaque.find(keyOf(s, i));
+        if (found == opaque.end()) {
+          ++orphans;
+          continue;
+        }
+        notAbove += found->second >= layer;
+        uint32_t x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+        for (int k = 0; k < 3; ++k) {
+          const auto &v = s.vertices[s.indices[i + k]];
+          const uint32_t x = std::min(uint32_t(std::lround((v.position[0] - t.position[0]) / t.squareSize)), field.size - 1);
+          const uint32_t y = std::min(uint32_t(std::lround((v.position[1] - t.position[1]) / t.squareSize)), field.size - 1);
+          x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+        }
+        bool any = false;
+        for (uint32_t y = y0; y <= y1 && !any && (x1 - x0 + 1) * (y1 - y0 + 1) <= 1024; ++y)
+          for (uint32_t x = x0; x <= x1 && !any; ++x)
+            any = terrain::layerCoverage(field, x, y, uint8_t(layer));
+        uncovered += !any && (x1 - x0 + 1) * (y1 - y0 + 1) <= 1024;
+      }
+    }
+  }
+  std::printf("terrain blended: %zu opaque triangles (unblended %zu), %zu in sheets: %zu orphans, %zu not above their "
+              "opaque layer, %zu uncovered\n",
+              opaqueTriangles, plainTriangles, sheetTriangles, orphans, notAbove, uncovered);
+  CHECK(opaqueTriangles == plainTriangles);
+  CHECK(orphans == 0 && notAbove == 0 && uncovered == 0);
+}
+
+static void terrainSimplificationTests(const terrain::HeightField &field, const scene::Terrain &t) {
+  const float maxError = 0.02f;
+  const auto chunks = terrain::build(field, t, 64, 1, maxError);
+  CHECK(chunks.size() == 32 * 32);
+  const uint32_t n = field.size; // cells a side of the simplified grid
+  const float scale = t.maxHeight / 65535.0f;
+  auto gridOf = [&](const mesh::Vertex &v, uint32_t &x, uint32_t &y) {
+    x = uint32_t(std::lround((v.position[0] - t.position[0]) / t.squareSize));
+    y = uint32_t(std::lround((v.position[1] - t.position[1]) / t.squareSize));
+  };
+  auto sample = [&](uint32_t x, uint32_t y) {
+    x = std::min(x, field.size - 1), y = std::min(y, field.size - 1);
+    return float(field.heights[size_t(y) * field.size + x]) * scale;
+  };
+  std::unordered_map<uint64_t, int> edges;
+  size_t triangles = 0, checkedSamples = 0, wrongWinding = 0;
+  float worst = 0;
+  for (size_t c = 0; c < chunks.size(); ++c)
+   for (const auto &s : chunks[c].surfaces) {
+    for (size_t i = 0; i + 2 < s.indices.size(); i += 3, ++triangles) {
+      uint32_t x[3], y[3];
+      for (int k = 0; k < 3; ++k)
+        gridOf(s.vertices[s.indices[i + k]], x[k], y[k]);
+      const int64_t cross = (int64_t(x[1]) - x[0]) * (int64_t(y[2]) - y[0]) - (int64_t(y[1]) - y[0]) * (int64_t(x[2]) - x[0]);
+      wrongWinding += cross <= 0;
+      for (int k = 0; k < 3; ++k) {
+        uint64_t a = uint64_t(y[k]) * (n + 1) + x[k], b = uint64_t(y[(k + 1) % 3]) * (n + 1) + x[(k + 1) % 3];
+        if (a > b)
+          std::swap(a, b);
+        ++edges[a << 32 | b];
+      }
+      // The error bound, on every 37th chunk (all samples in the triangle).
+      if (c % 37 || cross == 0)
+        continue;
+      const uint32_t lowX = std::min({x[0], x[1], x[2]}), highX = std::max({x[0], x[1], x[2]});
+      const uint32_t lowY = std::min({y[0], y[1], y[2]}), highY = std::max({y[0], y[1], y[2]});
+      for (uint32_t py = lowY; py <= highY; ++py)
+        for (uint32_t px = lowX; px <= highX; ++px) {
+          const double w0 = double((int64_t(x[1]) - px) * (int64_t(y[2]) - py) - (int64_t(y[1]) - py) * (int64_t(x[2]) - px)) / cross;
+          const double w1 = double((int64_t(x[2]) - px) * (int64_t(y[0]) - py) - (int64_t(y[2]) - py) * (int64_t(x[0]) - px)) / cross;
+          const double w2 = 1 - w0 - w1;
+          if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9)
+            continue;
+          const double surface = w0 * sample(x[0], y[0]) + w1 * sample(x[1], y[1]) + w2 * sample(x[2], y[2]);
+          worst = std::max(worst, float(std::abs(surface - sample(px, py))));
+          ++checkedSamples;
+        }
+    }
+  }
+  size_t open = 0, overShared = 0;
+  for (const auto &[key, count] : edges) {
+    const uint64_t a = key >> 32, b = key & 0xffffffffu;
+    const uint64_t ax = a % (n + 1), ay = a / (n + 1), bx = b % (n + 1), by = b / (n + 1);
+    const bool border = (ax == bx && (ax == 0 || ax == n)) || (ay == by && (ay == 0 || ay == n));
+    if (count > 2)
+      ++overShared;
+    else if (count == 1 && !border)
+      ++open;
+  }
+  std::printf("terrain simplified to %.3f m: %zu triangles (full grid %llu), worst sampled error %.4f m over %zu "
+              "samples, %zu open edges\n",
+              maxError, triangles, static_cast<unsigned long long>(2ull * n * n), worst, checkedSamples, open);
+  CHECK(open == 0);
+  CHECK(overShared == 0);
+  CHECK(wrongWinding == 0);
+  CHECK(worst <= 2 * maxError); // measured at split points only: interior samples may exceed maxError a little
+  CHECK(checkedSamples > 0);
+  CHECK(triangles < 2ull * n * n / 4);
+}
 
 static void jsonTests() {
   json::Value v;
@@ -83,6 +224,8 @@ static void installTests(const char *install) {
     CHECK(field.materials.size() == 8);
     const auto chunks = terrain::build(field, grid.terrains[0], 64, 16);
     CHECK(chunks.size() == 4); // 127 cells at step 16 -> 2x2 chunks of 64
+    terrainSimplificationTests(field, grid.terrains[0]);
+    terrainBlendTests(field, grid.terrains[0]);
   }
   {
     std::vector<uint8_t> ter;

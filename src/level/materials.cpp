@@ -84,6 +84,66 @@ void Library::load(const vfs::FileSystem &fs, const std::vector<std::string> &di
           mat.roughness = resolveTexture(fs, fileDir, m["roughnessBaseTex"].asString());
           mat.ao = resolveTexture(fs, fileDir, m["aoBaseTex"].asString());
           mat.terrainTexSize = float(m["baseColorBaseTexSize"].asNumber(m["diffuseSize"].asNumber(2)));
+          // [near, far] pairs (a number in older files: both).
+          auto pair = [&](const std::string &key, float fallback, float out[2]) {
+            const json::Value &v = m[key];
+            out[0] = out[1] = fallback;
+            if (v.isNull())
+              return;
+            if (v.size()) {
+              out[0] = float(v[0].asNumber(fallback));
+              out[1] = v.size() > 1 ? float(v[1].asNumber(out[0])) : out[0];
+            } else {
+              out[0] = out[1] = float(v.asNumber(fallback));
+            }
+          };
+          auto size = [&](const std::string &key, float fallback) {
+            const float v = float(m[key].asNumber(fallback));
+            return v > 0 ? v : fallback;
+          };
+          auto map = [&](const std::string &prefix, Material::TerrainMap &out, float detailStrength) {
+            out.base = resolveTexture(fs, fileDir, m[prefix + "BaseTex"].asString());
+            out.macro = resolveTexture(fs, fileDir, m[prefix + "MacroTex"].asString());
+            out.detail = resolveTexture(fs, fileDir, m[prefix + "DetailTex"].asString());
+            out.baseSize = size(prefix + "BaseTexSize", 0);
+            out.macroSize = size(prefix + "MacroTexSize", 60);
+            out.detailSize = size(prefix + "DetailTexSize", 2);
+            pair(prefix + "MacroStrength", 0.3f, out.macroStrength);
+            pair(prefix + "DetailStrength", detailStrength, out.detailStrength);
+            for (float *s : {out.macroStrength, out.detailStrength})
+              for (int i = 0; i < 2; ++i)
+                s[i] = std::clamp(s[i], 0.0f, 1.0f);
+          };
+          map("baseColor", mat.terrainColor, 0.5f);
+          map("normal", mat.terrainNormal, 0.5f);
+          map("roughness", mat.terrainRoughness, 0.3f);
+          map("height", mat.terrainHeight, 0.5f);
+          if (mat.terrainColor.base.empty()) { // before v1.5: diffuse, detail and macro maps
+            mat.terrainColor.base = mat.baseColor;
+            mat.terrainColor.baseSize = mat.terrainTexSize;
+            mat.terrainColor.detail = resolveTexture(fs, fileDir, m["detailMap"].asString());
+            mat.terrainColor.detailSize = size("detailSize", 2);
+            pair("detailStrength", 0.5f, mat.terrainColor.detailStrength);
+            mat.terrainColor.macro = resolveTexture(fs, fileDir, m["macroMap"].asString());
+            mat.terrainColor.macroSize = size("macroSize", 60);
+            pair("macroStrength", 0.3f, mat.terrainColor.macroStrength);
+            const float detailDistance = float(m["detailDistance"].asNumber(50));
+            mat.detailDistances[2] = detailDistance * 0.5f;
+            mat.detailDistances[3] = detailDistance;
+          }
+          auto four = [&](const char *key, float out[4]) {
+            const json::Value &v = m[key];
+            if (v.size() >= 4)
+              for (int i = 0; i < 4; ++i)
+                out[i] = float(v[i].asNumber(out[i]));
+          };
+          four("detailDistances", mat.detailDistances);
+          four("macroDistances", mat.macroDistances);
+          float atten[2];
+          pair("detailDistAtten", 0, atten);
+          std::copy_n(atten, 2, mat.detailDistAtten);
+          pair("macroDistAtten", 0, atten);
+          std::copy_n(atten, 2, mat.macroDistAtten);
           const size_t index = m_materials.size();
           m_materials.push_back(std::move(mat));
           for (const auto &key : {m["internalName"].asString(), m["name"].asString(), kv.first})
@@ -109,6 +169,8 @@ void Library::load(const vfs::FileSystem &fs, const std::vector<std::string> &di
         mat.opacity = tex({"opacityMap"});
         mat.emissive = tex({"emissiveMap", "glowMap"});
         floats(s["baseColorFactor"].isNull() ? s["diffuseColor"] : s["baseColorFactor"], mat.baseColorFactor, 4);
+        if (!s["opacityFactor"].isNull())
+          mat.baseColorFactor[3] *= float(s["opacityFactor"].asNumber(1));
         mat.roughnessFactor = float(s["roughnessFactor"].asNumber(-1));
         mat.metallicFactor = float(s["metallicFactor"].asNumber(-1));
         floats(s["emissiveFactor"], mat.emissiveFactor, 3);
@@ -119,6 +181,7 @@ void Library::load(const vfs::FileSystem &fs, const std::vector<std::string> &di
         mat.alphaTest = m["alphaTest"].asBool(false);
         mat.alphaRef = int(m["alphaRef"].asNumber(127));
         mat.translucent = m["translucent"].asBool(false);
+        mat.translucentBlendOp = m["translucentBlendOp"].asString();
         mat.doubleSided = m["doubleSided"].asBool(false);
         const size_t index = m_materials.size();
         const std::string mapTo = m["mapTo"].asString();

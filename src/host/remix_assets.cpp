@@ -1,9 +1,13 @@
 #include "host/remix_assets.h"
+#include <cmath>
 #include "host/log.h"
+#include "host/texture_bake.h"
 
 #include <remix/remix_native_ext.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cwchar>
 
 namespace beampt::assets {
@@ -71,6 +75,328 @@ uint64_t Preparer::texture(const std::string &path, bool srgb, const std::string
   }
   m_onTexture(std::move(item));
   return hash;
+}
+
+namespace {
+
+float srgbToLinear(float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); }
+uint8_t linearToSrgb8(float v) {
+  v = std::clamp(v, 0.0f, 1.0f);
+  const float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+  return uint8_t(std::lround(s * 255));
+}
+uint8_t unorm8(float v) { return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255)); }
+
+// BeamNG's strength of a macro or detail map at a distance from the camera
+// (terrain.h.hlsl blendDetailMacro and calculateStrenth): [0] near fading to
+// [1] far between distances[1] and [2], each attenuated by atten (1: to 0)
+// before distances[1] and after distances[2]; 0 from `cutoff` on.
+float strengthAt(const float strength[2], const float distances[4], const float atten[2], float distance,
+                 float cutoff) {
+  if (distance >= cutoff)
+    return 0;
+  auto ramp = [&](float from, float to) {
+    return to > from ? std::clamp((distance - from) / (to - from), 0.0f, 1.0f) : distance > from ? 1.0f : 0.0f;
+  };
+  const float nearFactor = ramp(distances[0], distances[1]), middle = ramp(distances[1], distances[2]),
+              farFactor = ramp(distances[2], distances[3]);
+  const float a0 = 1 - atten[0], a1 = 1 - atten[1];
+  const float nearValue = a0 * strength[0] + (strength[0] - a0 * strength[0]) * nearFactor;
+  const float farValue = strength[1] + (a1 * strength[1] - strength[1]) * farFactor;
+  return nearValue + (farValue - nearValue) * middle;
+}
+
+// The camera distance at which a texel of `metresPerTexel` covers about one
+// pixel (BEAMPT_TERRAIN_FOOTPRINT radians a pixel; default: 65 degrees over
+// 1080 rows), as the path tracer picks the mip of a texture at that distance.
+float distanceForTexel(float metresPerTexel) {
+  static const float footprint = [] {
+    const char *v = std::getenv("BEAMPT_TERRAIN_FOOTPRINT");
+    const float f = v ? float(std::atof(v)) : 0.00118f;
+    return f > 0 ? f : 0.00118f;
+  }();
+  return metresPerTexel / footprint;
+}
+
+} // namespace
+
+// BeamNG's terrain shader (shaders/common/terrain/terrain.h.hlsl,
+// calculateValue) adds each map's macro and detail to its base map, by
+// strengths that change with the distance from the camera, in stored values:
+// colour = base + (macro x 2 - 1) x macroStrength + (detail x 2 - 1) x
+// detailStrength; roughness likewise; the normal lerped toward the detail's.
+// It blends up to four layers a pixel by the layer map (bilinear between its
+// samples), sharpened by each layer's height. Remix multiplies a material's
+// colour by one second texture (remixapi_MaterialColorModulationEXT), so a
+// layer is made of:
+//  - its mesh coordinates in its detail maps' repeats;
+//  - a modulation covering the terrain once, a texel per sample: the base
+//    colour map plus the macro's term (at a middle distance), stored as linear
+//    x k so that it brightens as well as darkens (k per layer: its brightest
+//    channel maps to 1); its alpha the layer's coverage (terrain::layerCoverage);
+//  - its albedo lin(b + (detail x 2 - 1) x strength) / lin(b) / k per channel,
+//    b the layer's mean colour: BeamNG's sum as a factor of the colour where
+//    the layer is. The strength at the distance each mip is seen from (a texel
+//    a pixel), so detail fades with distance as BeamNG fades it; roughness
+//    and normal maps likewise, around the layer's mean base roughness and the
+//    heightfield's normal;
+//  - for its sheet over lower layers, a blend mask from its detail height:
+//    BeamNG's height blend (calcHeightBlend) as smoothstep(g - r, g + r,
+//    coverage), the centre g where the layer's height takes over.
+// (Remix clamps albedo x tint to 1 before the modulation; neither texture
+// exceeds it.)
+std::vector<TerrainLayer> Preparer::terrainLayers(const terrain::HeightField &field, const scene::Terrain &t) {
+  const std::vector<std::string> &names = field.materials.empty() ? t.materials : field.materials;
+  std::vector<TerrainLayer> layers(names.size());
+  const uint32_t s = field.size;
+  if (!s || field.layers.size() < size_t(s) * s)
+    return layers;
+  // Decoded maps (stored values) and their mips, by path.
+  std::unordered_map<std::string, std::vector<bake::Level>> chains;
+  auto chain = [&](const std::string &path) -> const std::vector<bake::Level> * {
+    if (path.empty() || path[0] == '@')
+      return nullptr;
+    auto [it, added] = chains.try_emplace(path);
+    if (added) {
+      std::vector<uint8_t> bytes;
+      std::string err;
+      materials::Image decoded, rgba;
+      if (!m_fs.read(path, bytes) || !materials::decode(bytes, path, false, decoded, &err) ||
+          !materials::toRgba8(decoded, rgba) || !rgba.width || !rgba.height ||
+          rgba.data.size() < size_t(rgba.width) * rgba.height * 4) {
+        log("%s: terrain texture %s: %s", m_tag, path.c_str(), err.empty() ? "missing or undecodable" : err.c_str());
+        return nullptr;
+      }
+      bake::Level level;
+      level.width = rgba.width;
+      level.height = rgba.height;
+      rgba.data.resize(size_t(rgba.width) * rgba.height * 4);
+      level.data = std::move(rgba.data);
+      it->second = bake::mipChain(std::move(level), false);
+    }
+    return it->second.empty() ? nullptr : &it->second;
+  };
+  auto emit = [&](uint64_t hash, materials::Image image) {
+    if (!m_textures.count(hash)) {
+      m_textures.insert(hash);
+      TextureData item;
+      item.hash = hash;
+      item.image = std::move(image);
+      m_onTexture(std::move(item));
+    }
+    return hash;
+  };
+  float linear[256];
+  for (int i = 0; i < 256; ++i)
+    linear[i] = srgbToLinear(i / 255.0f);
+  const float sq = t.squareSize > 0 ? t.squareSize : 1;
+  // A detail map's mips, each with its value at the distance it is seen from.
+  auto detailMips = [&](const std::vector<bake::Level> &source, float detailSize, const materials::Material &m,
+                        const float strength[2], auto &&texel) {
+    std::vector<bake::Level> out;
+    for (size_t level = 0; level < source.size(); ++level) {
+      const bake::Level &from = source[level];
+      const float metresPerTexel = detailSize / float(from.width);
+      const float f = strengthAt(strength, m.detailDistances, m.detailDistAtten, distanceForTexel(metresPerTexel),
+                                 std::min(250.0f, m.detailDistances[3]));
+      bake::Level to;
+      to.width = from.width;
+      to.height = from.height;
+      to.data.resize(from.data.size());
+      for (size_t i = 0; i < from.data.size(); i += 4)
+        texel(&from.data[i], f, &to.data[i]);
+      out.push_back(std::move(to));
+    }
+    return out;
+  };
+  for (size_t layer = 0; layer < names.size() && layer < 255; ++layer) {
+    const materials::Material *m = m_library.findTerrain(names[layer]);
+    if (!m)
+      continue;
+    const auto &color = m->terrainColor;
+    const auto *base = chain(color.base);
+    if (!base) {
+      layers[layer].material = layers[layer].overlay = material(names[layer], true);
+      layers[layer].metresPerUv = m->terrainTexSize > 0 ? m->terrainTexSize : 2;
+      continue;
+    }
+    // The layer's colour at each sample: base + macro (BeamNG's sum at a middle
+    // distance); its coverage as alpha.
+    const float baseSize = color.baseSize > 0 ? color.baseSize : float(s) * sq;
+    const bake::Level &baseLevel = bake::levelFor(*base, float((*base)[0].width) / baseSize, 1 / sq);
+    const auto *macro = chain(color.macro);
+    const bake::Level *macroLevel =
+        macro ? &bake::levelFor(*macro, float((*macro)[0].width) / color.macroSize, 1 / sq) : nullptr;
+    const float macroFactor = strengthAt(color.macroStrength, m->macroDistances, m->macroDistAtten, 50,
+                                         std::min(1000.0f, m->macroDistances[3]));
+    bake::Level modulation;
+    modulation.width = modulation.height = s;
+    modulation.data.resize(size_t(s) * s * 4);
+    double sum[3] = {};
+    size_t count = 0;
+    std::vector<uint32_t> histogram(256, 0);
+    size_t covered = 0;
+    for (uint32_t y = 0; y < s; ++y)
+      for (uint32_t x = 0; x < s; ++x) {
+        const float px = float(x) * sq, py = float(y) * sq;
+        float b[4], c[4] = {0.5f, 0.5f, 0.5f, 1};
+        // Base maps: u from the terrain's corner along +x, the top row at +y.
+        bake::sampleBilinear(baseLevel, px / baseSize, 1 - py / baseSize, b);
+        if (macroLevel)
+          bake::sampleBilinear(*macroLevel, px / color.macroSize, py / color.macroSize, c);
+        uint8_t *out = &modulation.data[(size_t(y) * s + x) * 4];
+        for (int ch = 0; ch < 3; ++ch)
+          out[ch] = unorm8(b[ch] + (c[ch] * 2 - 1) * macroFactor);
+        const bool cover = terrain::layerCoverage(field, x, y, uint8_t(layer));
+        out[3] = cover ? 255 : 0;
+        if (field.layers[size_t(y) * s + x] == layer) {
+          for (int ch = 0; ch < 3; ++ch)
+            sum[ch] += out[ch] / 255.0;
+          ++count;
+        }
+        if (cover) {
+          ++histogram[std::max({out[0], out[1], out[2]})];
+          ++covered;
+        }
+      }
+    if (!count)
+      continue; // nowhere on the terrain
+    float mean[3];
+    for (int ch = 0; ch < 3; ++ch)
+      mean[ch] = float(sum[ch] / count);
+    // k: the brightest linear channel (99.9th percentile) maps to 1.
+    size_t seen = 0;
+    int top = 255;
+    for (; top > 0; --top)
+      if ((seen += histogram[top]) > covered / 1000)
+        break;
+    const float k = std::clamp(1.0f / std::max(linear[top], 1e-3f), 1.0f, 16.0f);
+    for (size_t i = 0; i < modulation.data.size(); i += 4)
+      for (int ch = 0; ch < 3; ++ch)
+        modulation.data[i + ch] = linearToSrgb8(linear[modulation.data[i + ch]] * k);
+    const uint64_t salt = fnv(m->name, fnv(names[layer], 0x5445524C41594552ull));
+    MaterialData item;
+    item.hash = salt;
+    item.material = *m;
+    item.modulation = emit(salt ^ 0x4D4F44, bake::encode(bake::mipChain(std::move(modulation), true),
+                                                         materials::Format::BC3_SRGB));
+    // Mean base roughness where the layer is (every 4th sample).
+    float meanRough = 0.9f;
+    if (const auto *rough = chain(m->terrainRoughness.base)) {
+      const float roughSize = m->terrainRoughness.baseSize > 0 ? m->terrainRoughness.baseSize : float(s) * sq;
+      double total = 0;
+      size_t n = 0;
+      for (uint32_t y = 0; y < s; y += 4)
+        for (uint32_t x = 0; x < s; x += 4)
+          if (field.layers[size_t(y) * s + x] == layer) {
+            float r[4];
+            bake::sampleBilinear((*rough)[0], float(x) * sq / roughSize, 1 - float(y) * sq / roughSize, r);
+            total += r[0];
+            ++n;
+          }
+      if (n)
+        meanRough = float(total / n);
+    }
+    item.material.roughnessFactor = std::clamp(meanRough, 0.0f, 1.0f);
+    // The mesh's coordinates: the detail maps' repeats.
+    float uvSize = 2;
+    for (const auto *map : {&color, &m->terrainNormal, &m->terrainRoughness})
+      if (!map->detail.empty()) {
+        uvSize = map->detailSize;
+        break;
+      }
+    for (const auto *map : {&color, &m->terrainNormal, &m->terrainRoughness, &m->terrainHeight})
+      if (!map->detail.empty() && map->detailSize != uvSize)
+        log("%s: terrain layer %s: a detail map repeats every %.1f m, not %.1f m (drawn at %.1f m)", m_tag,
+            names[layer].c_str(), map->detailSize, uvSize, uvSize);
+    const float scale = uvSize / (float(s) * sq), offset = 0.5f / float(s);
+    item.modulationTransform[0][0] = item.modulationTransform[1][1] = scale;
+    item.modulationTransform[0][1] = item.modulationTransform[1][0] = 0;
+    item.modulationTransform[0][2] = item.modulationTransform[1][2] = offset;
+    // Albedo: BeamNG's sum as a factor of the mean colour, over k.
+    const float meanLinear[3] = {std::max(srgbToLinear(mean[0]), 1e-4f), std::max(srgbToLinear(mean[1]), 1e-4f),
+                                 std::max(srgbToLinear(mean[2]), 1e-4f)};
+    if (const auto *detail = chain(color.detail)) {
+      auto mips = detailMips(*detail, uvSize, *m, color.detailStrength, [&](const uint8_t *d, float f, uint8_t *out) {
+        for (int ch = 0; ch < 3; ++ch) {
+          const float value = std::clamp(mean[ch] + (d[ch] / 255.0f * 2 - 1) * f, 0.0f, 1.0f);
+          out[ch] = linearToSrgb8(srgbToLinear(value) / meanLinear[ch] / k);
+        }
+        out[3] = 255;
+      });
+      item.albedo = emit(salt ^ 0xA1BED0, bake::encode(mips, materials::Format::BC1_SRGB));
+    } else {
+      for (int ch = 0; ch < 3; ++ch)
+        item.material.baseColorFactor[ch] = 1 / k;
+    }
+    if (const auto *detail = chain(m->terrainRoughness.detail)) {
+      auto mips = detailMips(*detail, uvSize, *m, m->terrainRoughness.detailStrength,
+                             [&](const uint8_t *d, float f, uint8_t *out) {
+                               out[0] = out[1] = out[2] = unorm8(meanRough + (d[0] / 255.0f * 2 - 1) * f);
+                               out[3] = 255;
+                             });
+      item.roughness = emit(salt ^ 0x2006, bake::encode(mips, materials::Format::BC1));
+    }
+    if (const auto *detail = chain(m->terrainNormal.detail)) {
+      // BeamNG's decode (decodeNormalBC5) flips green; the mesh's v runs along
+      // +y as BeamNG's coordinates do, so the result is a DX tangent map.
+      auto mips = detailMips(*detail, uvSize, *m, m->terrainNormal.detailStrength,
+                             [&](const uint8_t *d, float f, uint8_t *out) {
+                               const float x = d[0] / 255.0f * 2 - 1, y = -(d[1] / 255.0f * 2 - 1);
+                               const float z = std::sqrt(std::max(0.0f, 1 - x * x - y * y));
+                               const float n[3] = {x * f, y * f, 1 - f + z * f};
+                               const float len = std::max(std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), 1e-6f);
+                               for (int ch = 0; ch < 3; ++ch)
+                                 out[ch] = unorm8(n[ch] / len * 0.5f + 0.5f);
+                               out[3] = 255;
+                             });
+      item.normal = emit(salt ^ 0x4E4F524D, bake::pack(mips, materials::Format::RGBA8));
+    }
+    // The sheet's blend mask from the detail height h (BeamNG: height + 2 x
+    // layer weight against the layers below; a layer takes over within 0.5 of
+    // height): the takeover's centre g = 0.475 - (h x 2 - 1) x strength / 4 in
+    // coverage, its half width r 0.094.
+    const float heightStrength = m->terrainHeight.detailStrength[0];
+    auto maskTexel = [&](float h, uint8_t *out) {
+      out[0] = unorm8(0.094f);
+      out[1] = unorm8(0.475f - (h * 2 - 1) * heightStrength / 4);
+      out[2] = 0;
+      out[3] = 255;
+    };
+    bake::Level mask;
+    float maskScale = 1;
+    if (const auto *height = chain(m->terrainHeight.detail)) {
+      mask.width = (*height)[0].width;
+      mask.height = (*height)[0].height;
+      mask.data.resize((*height)[0].data.size());
+      for (size_t i = 0; i < mask.data.size(); i += 4)
+        maskTexel((*height)[0].data[i] / 255.0f, &mask.data[i]);
+      maskScale = uvSize / m->terrainHeight.detailSize;
+    } else {
+      mask.width = mask.height = 4;
+      mask.data.resize(64);
+      for (size_t i = 0; i < mask.data.size(); i += 4)
+        maskTexel(0.5f, &mask.data[i]);
+    }
+    MaterialData overlay = item;
+    overlay.hash = salt ^ 0x4F5645524C4159ull;
+    overlay.blendMask = emit(salt ^ 0x4D41534B, bake::encode(bake::mipChain(std::move(mask), false),
+                                                             materials::Format::BC1));
+    overlay.blendMaskScale = maskScale;
+    for (MaterialData *entry : {&item, &overlay})
+      if (m_materials.insert(entry->hash).second) {
+        MaterialData copy = *entry;
+        m_onMaterial(std::move(copy));
+      }
+    layers[layer].material = item.hash;
+    layers[layer].overlay = overlay.hash;
+    layers[layer].metresPerUv = uvSize;
+    log("%s: terrain layer %s: mean colour (%.2f %.2f %.2f), roughness %.2f, k %.2f, detail every %.1f m, macro "
+        "%.2f every %.0f m, %zu samples",
+        m_tag, names[layer].c_str(), mean[0], mean[1], mean[2], meanRough, k, uvSize, macro ? macroFactor : 0.0f,
+        color.macroSize, count);
+  }
+  return layers;
 }
 
 uint64_t Preparer::material(const std::string &name, bool terrain, uint64_t salt, const float *paint) {
@@ -154,11 +480,13 @@ remixapi_MaterialHandle Cache::createMaterial(remixapi_Interface &api, uint64_t 
     const auto &m = item->material;
     opaque.albedoConstant = {m.baseColorFactor[0] * item->tint[0], m.baseColorFactor[1] * item->tint[1],
                              m.baseColorFactor[2] * item->tint[2]};
-    opaque.opacityConstant = m.baseColorFactor[3];
+    opaque.opacityConstant = std::clamp(m.baseColorFactor[3], 0.0f, 1.0f);
     if (m.roughnessFactor >= 0)
-      opaque.roughnessConstant = m.roughnessFactor;
+      opaque.roughnessConstant = std::clamp(m.roughnessFactor, 0.0f, 1.0f);
+    else if (m.translucent && !has(item->roughness))
+      opaque.roughnessConstant = 0.05f;
     if (m.metallicFactor >= 0)
-      opaque.metallicConstant = m.metallicFactor;
+      opaque.metallicConstant = std::clamp(m.metallicFactor, 0.0f, 1.0f);
     if (has(item->albedo))
       info.albedoTexture = albedo.text;
     if (has(item->normal)) {
@@ -174,10 +502,40 @@ remixapi_MaterialHandle Cache::createMaterial(remixapi_Interface &api, uint64_t 
       info.emissiveIntensity = 1;
       info.emissiveColorConstant = {m.emissiveFactor[0], m.emissiveFactor[1], m.emissiveFactor[2]};
     }
-    if (m.alphaTest || item->alphaFromAlbedo) {
+    if (m.translucent) {
+      opaque.useDrawCallAlphaState = 0;
+      opaque.blendType_hasvalue = 1;
+      if (_stricmp(m.translucentBlendOp.c_str(), "Add") == 0)
+        opaque.blendType_value = 6; // ONE, ONE
+      else if (_stricmp(m.translucentBlendOp.c_str(), "AddAlpha") == 0)
+        opaque.blendType_value = 1; // SRC_ALPHA, ONE
+      else if (_stricmp(m.translucentBlendOp.c_str(), "Mul") == 0)
+        opaque.blendType_value = 7; // DST_COLOR, ZERO
+      else
+        opaque.blendType_value = 0; // SRC_ALPHA, ONE_MINUS_SRC_ALPHA (PreMulAlpha / LerpAlpha)
+    }
+    if (m.alphaTest || (!m.translucent && item->alphaFromAlbedo)) {
       opaque.alphaTestType = 6; // greater or equal
       opaque.alphaReferenceValue = uint8_t(std::clamp(m.alphaTest ? m.alphaRef : 64, 1, 255));
     }
+  }
+  remixapi_MaterialColorModulationEXT modulation = {};
+  HashPath modulationPath(item ? item->modulation : 0);
+  if (item && has(item->modulation)) {
+    modulation.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_COLOR_MODULATION_EXT;
+    modulation.texture = modulationPath.text;
+    std::memcpy(modulation.transform, item->modulationTransform, sizeof(modulation.transform));
+    modulation.pNext = pbr.pNext;
+    pbr.pNext = &modulation;
+  }
+  remixapi_MaterialBlendModulationEXT blend = {};
+  HashPath maskPath(item ? item->blendMask : 0);
+  if (item && has(item->blendMask)) {
+    blend.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_BLEND_MODULATION_EXT;
+    blend.maskTexture = maskPath.text;
+    blend.transform[0][0] = blend.transform[1][1] = item->blendMaskScale;
+    blend.pNext = pbr.pNext;
+    pbr.pNext = &blend;
   }
   opaque.pNext = &pbr;
   info.pNext = &opaque;

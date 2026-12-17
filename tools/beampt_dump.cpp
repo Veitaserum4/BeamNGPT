@@ -1,6 +1,7 @@
+#include <algorithm>
 // Offline check of the level reader: parses a level from a BeamNG install and
 // writes its world (terrain + static shapes) as OBJ for a look in Blender.
-//   beampt_dump <install dir> <level> [out.obj] [--no-terrain] [--max-shapes N]
+//   beampt_dump <install dir> <level> [out.obj] [--no-terrain] [--max-shapes N] [--terrain-error M]
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -18,7 +19,7 @@ using namespace beampt;
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: beampt_dump <install dir> <level> [out.obj] [--no-terrain] [--max-shapes N]\n");
+    std::fprintf(stderr, "usage: beampt_dump <install dir> <level> [out.obj] [--no-terrain] [--max-shapes N] [--terrain-error M]\n");
     return 2;
   }
   const auto t0 = std::chrono::steady_clock::now();
@@ -27,12 +28,15 @@ int main(int argc, char **argv) {
   };
   bool terrainOn = true;
   size_t maxShapes = SIZE_MAX;
+  float terrainError = 0;
   const char *outPath = nullptr;
   for (int i = 3; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--no-terrain"))
       terrainOn = false;
     else if (!std::strcmp(argv[i], "--max-shapes") && i + 1 < argc)
       maxShapes = size_t(std::atoll(argv[++i]));
+    else if (!std::strcmp(argv[i], "--terrain-error") && i + 1 < argc)
+      terrainError = float(std::atof(argv[++i]));
     else
       outPath = argv[i];
   }
@@ -97,12 +101,17 @@ int main(int argc, char **argv) {
         std::printf("terrain %s: %s\n", t.file.c_str(), error.c_str());
         continue;
       }
-      // OBJ output: every 4th sample keeps files small.
-      const auto chunks = terrain::build(field, t, 64, obj ? 4 : 1);
-      std::printf("terrain %s: v%u size %u, %zu materials, %zu chunks\n", t.file.c_str(), field.version, field.size,
-                  field.materials.size(), chunks.size());
+      // OBJ output without a simplification: every 4th sample.
+      const auto chunks = terrain::build(field, t, 64, obj && terrainError <= 0 ? 4 : 1, terrainError);
+      size_t triangles = 0;
       for (const auto &c : chunks)
-        writeSurface(c.surface, nullptr);
+        for (const auto &surface : c.surfaces)
+          triangles += surface.indices.size() / 3;
+      std::printf("terrain %s: v%u size %u, %zu materials, %zu chunks, %zu triangles (error %.3f m)\n", t.file.c_str(),
+                  field.version, field.size, field.materials.size(), chunks.size(), triangles, terrainError);
+      for (const auto &c : chunks)
+        for (const auto &surface : c.surfaces)
+          writeSurface(surface, nullptr);
     }
   }
   std::map<std::string, std::unique_ptr<shape::Shape>> shapes;
@@ -127,6 +136,24 @@ int main(int argc, char **argv) {
   }
   std::printf("shapes: %zu unique, %zu failed, %zu instances, %llu triangles total (%.0f ms)\n", shapes.size(), failed,
               drawn, (unsigned long long)triangles, ms());
+  if (std::getenv("BEAMPT_DUMP_SHAPE_STATS")) {
+    // Shapes by draws (instances x surfaces): what a renderer drawing each
+    // instance's surfaces separately records.
+    std::map<std::string, size_t> uses;
+    for (const auto &s : level.statics)
+      ++uses[s.shape];
+    std::vector<std::pair<size_t, std::string>> byDraws;
+    for (const auto &[name, count] : uses)
+      if (const auto &shape = shapes[name])
+        byDraws.push_back({count * shape->surfaces.size(), name});
+    std::sort(byDraws.rbegin(), byDraws.rend());
+    for (size_t i = 0; i < byDraws.size() && i < 25; ++i) {
+      const auto &shape = *shapes[byDraws[i].second];
+      std::printf("  %6zu draws: %5zu x %2zu surfaces, %6llu triangles  %s\n", byDraws[i].first,
+                  uses[byDraws[i].second], shape.surfaces.size(), (unsigned long long)shape.triangles,
+                  byDraws[i].second.c_str());
+    }
+  }
   std::printf("unknown materials: %zu\n", unknownMaterials.size());
   int shown = 0;
   for (const auto &kv : unknownMaterials)
