@@ -114,6 +114,9 @@ struct Incoming {
   float livePosition[3] = {}, liveForward[3] = {0, -1, 0}, liveUp[3] = {0, 0, 1};
   bool hasLive = false;
   uint32_t seq = 0;
+  std::vector<LightDef> lightDefs;
+  uint64_t materials = 0;  // bumped when switching primitives change material
+  std::vector<LitLight> lit;
   uint64_t topology = 0;  // bumped when vertex/index counts or primitives change
   uint64_t geometry = 0;  // bumped per readback
   bool hasNormals = false;
@@ -126,6 +129,8 @@ uint64_t g_copyFaults = 0;
 // Render-thread state.
 struct Surface {
   uint32_t material;
+  int primitive = -1;      // a switching primitive's own surface (else -1: the material's)
+  uint32_t shown = 0;      // the material id it shows
   remixapi_MeshHandle mesh = nullptr;
   uint64_t instance = 0;
   std::vector<uint32_t> remap;   // surface vertex -> vehicle vertex
@@ -148,6 +153,8 @@ struct Live {
   std::vector<uint64_t> scratchAddHandles;
   std::vector<remixapi_SceneInstanceChangeEXT> scratchChanges;
   std::vector<uint64_t> scratchRemovals;
+  uint64_t materials = 0;                  // the switched materials the surfaces show
+  std::vector<remixapi_LightHandle> lights; // this frame's lit lights
 };
 std::map<int, Live> g_live;
 
@@ -177,7 +184,7 @@ void basis(const float f[3], const float u[3], float m[3][3]) {
 }
 remixapi_MaterialHandle g_paint = nullptr;
 assets::Cache g_cache; // vehicle textures and materials
-uint64_t g_updates = 0, g_rebuilds = 0, g_updateFailures = 0;
+uint64_t g_updates = 0, g_rebuilds = 0, g_updateFailures = 0, g_switches = 0;
 
 // Copies from an address the Lua bridge gave; false on an access fault
 // (a stale address).
@@ -222,7 +229,15 @@ remixapi_MaterialHandle paint(remixapi_Interface &api) {
   return g_paint;
 }
 
+void destroyLights(remixapi_Interface &api, Live &live) {
+  for (remixapi_LightHandle l : live.lights)
+    if (l)
+      api.DestroyLight(l);
+  live.lights.clear();
+}
+
 void destroy(remixapi_Interface &api, Live &live) {
+  destroyLights(api, live);
   static const auto remove = nativeFunction<PFN_remixapi_RemoveSceneInstancesEXT>("remixapi_RemoveSceneInstancesEXT");
   live.scratchRemovals.clear();
   for (Surface &s : live.surfaces) {
@@ -298,17 +313,138 @@ void resolveSurfaceNormals(const Incoming &in, Surface &s) {
   }
 }
 
+// The material a surface shows: a switching primitive's current one.
+uint32_t shownMaterial(const Incoming &in, const Surface &s) {
+  if (s.primitive >= 0 && size_t(s.primitive) < in.primitives.size())
+    return in.primitives[s.primitive].material;
+  return s.material;
+}
+
+// (Re)creates surface i's mesh from its current vertices, with the material
+// it shows; its instance is added again by update().
+bool createSurfaceMesh(remixapi_Interface &api, int id, Live &live, const Incoming &in, size_t i) {
+  static const auto remove = nativeFunction<PFN_remixapi_RemoveSceneInstancesEXT>("remixapi_RemoveSceneInstancesEXT");
+  Surface &s = live.surfaces[i];
+  if (s.instance && remove)
+    remove(&s.instance, 1);
+  s.instance = 0;
+  if (s.mesh)
+    api.DestroyMesh(s.mesh);
+  s.mesh = nullptr;
+  std::vector<remixapi_HardcodedVertex> verts(s.remap.size());
+  for (size_t k = 0; k < s.remap.size(); ++k) {
+    const uint32_t v = s.remap[k];
+    remixapi_HardcodedVertex &hv = verts[k];
+    hv = {};
+    std::memcpy(hv.position, &s.positions[k * 3], sizeof(hv.position));
+    std::memcpy(hv.normal, &s.normals[k * 3], sizeof(hv.normal));
+    if (in.texcoords.size() >= size_t(in.vertexCount) * 2)
+      std::memcpy(hv.texcoord, &in.texcoords[size_t(v) * 2], sizeof(hv.texcoord));
+    hv.color = 0xFFFFFFFF;
+  }
+  remixapi_MeshInfoSurfaceTriangles surf = {};
+  surf.vertices_values = verts.data();
+  surf.vertices_count = verts.size();
+  surf.indices_values = s.indices.data();
+  surf.indices_count = s.indices.size();
+  remixapi_MaterialHandle m = nullptr;
+  if (in.job && in.job->done && s.shown < in.job->byMaterialId.size())
+    if (const uint64_t hash = in.job->byMaterialId[s.shown])
+      m = g_cache.material(hash);
+  if (!m && s.shown != s.material && in.job && in.job->done && s.material < in.job->byMaterialId.size())
+    if (const uint64_t hash = in.job->byMaterialId[s.material])
+      m = g_cache.material(hash);
+  surf.material = m ? m : paint(api);
+  remixapi_MeshInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  info.hash = 0x56454800000000ull ^ (uint64_t(uint32_t(id)) * 0x9E3779B97F4A7C15ull) ^
+              (uint64_t(i) * 0xBF58476D1CE4E5B9ull) ^ in.topology ^ (uint64_t(s.shown) << 40);
+  info.surfaces_values = &surf;
+  info.surfaces_count = 1;
+  if (api.CreateMesh(&info, &s.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    s.mesh = nullptr;
+    log("vehicles: CreateMesh failed for vehicle %d surface %zu", id, i);
+    return false;
+  }
+  return true;
+}
+
+// Light props: BeamNG's brightness is candela / 5000 (jbeam/sections/meshs.lua);
+// a sphere light's radiance is its intensity over its disc (pi r^2), in the
+// units the sun uses (radiance 4 for BeamNG brightness 1: ~100 klx, so one
+// unit of intensity is ~78,500 cd). BEAMPT_LIGHT_SCALE scales them all.
+void drawLights(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
+  destroyLights(api, live);
+  if (in.lit.empty())
+    return;
+  static const float scale = [] {
+    char v[32];
+    return GetEnvironmentVariableA("BEAMPT_LIGHT_SCALE", v, sizeof(v)) ? std::strtof(v, nullptr) : 1.0f;
+  }();
+  if (!(scale > 0))
+    return;
+  constexpr float pi = 3.14159265f, candelaPerUnit = 78500, candelaPerBrightness = 5000;
+  for (const LitLight &l : in.lit) {
+    const LightDef *def = nullptr;
+    for (const LightDef &d : in.lightDefs)
+      if (d.pid == l.pid) {
+        def = &d;
+        break;
+      }
+    if (!def)
+      continue;
+    const float radius = def->sourceRadius > 0 ? def->sourceRadius : 0.04f;
+    const float intensity = def->brightness * l.scale * candelaPerBrightness / candelaPerUnit * scale;
+    const float k = intensity / (pi * radius * radius);
+    remixapi_LightInfoSphereEXT sphere = {};
+    sphere.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+    sphere.position = {l.position[0], l.position[1], l.position[2]};
+    sphere.radius = radius;
+    sphere.volumetricRadianceScale = 1;
+    if (def->spot) {
+      // Torque's spot angles are the whole cone; Remix shapes by the half angle,
+      // softness the fraction of it that fades.
+      const float d = std::sqrt(l.direction[0] * l.direction[0] + l.direction[1] * l.direction[1] +
+                                l.direction[2] * l.direction[2]);
+      const float outer = std::clamp(def->outerAngle, 1.0f, 179.0f);
+      if (d > 1e-4f) {
+        sphere.shaping_hasvalue = 1;
+        sphere.shaping_value.direction = {l.direction[0] / d, l.direction[1] / d, l.direction[2] / d};
+        sphere.shaping_value.coneAngleDegrees = outer * 0.5f;
+        sphere.shaping_value.coneSoftness = std::clamp(1 - def->innerAngle / outer, 0.0f, 1.0f);
+        sphere.shaping_value.focusExponent = 0;
+      }
+    }
+    remixapi_LightInfo info = {};
+    info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    info.pNext = &sphere;
+    info.hash = 0x4C49474854ull ^ (uint64_t(uint32_t(id)) << 24) ^ uint64_t(uint32_t(l.pid)) * 0x9E3779B97F4A7C15ull;
+    info.radiance = {def->color[0] * k, def->color[1] * k, def->color[2] * k};
+    remixapi_LightHandle handle = nullptr;
+    if (api.CreateLight(&info, &handle) == REMIXAPI_ERROR_CODE_SUCCESS && handle) {
+      live.lights.push_back(handle);
+      api.DrawLightInstance(handle);
+    }
+  }
+}
+
 // One independent mesh per material surface so spinning wheels or deforming
 // panels do not force BLAS refits/rebuilds on rigid body/interior surfaces.
 bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
   destroy(api, live);
   live.surfaces.clear();
   live.builtWith = in.job && in.job->done ? in.job.get() : nullptr;
-  std::map<uint32_t, std::vector<uint32_t>> trianglesByMaterial; // material -> vehicle vertex indices
+  // Surfaces by material; a switching primitive (a glow mesh's: the left
+  // indicator's lens switches, the right's does not) has one of its own.
+  auto keyOf = [&](size_t index) {
+    const Primitive &p = in.primitives[index];
+    return p.switches ? std::pair<int64_t, int>(-1, int(index)) : std::pair<int64_t, int>(p.material, -1);
+  };
+  std::map<std::pair<int64_t, int>, std::vector<uint32_t>> trianglesByMaterial; // key -> vertex indices
   // Coincident duplicate triangles (BeamNG layers some parts twice; its raster
   // passes resolve them, the path tracer z-fights): the first copy is kept.
   static const bool dedup = envFlag("BEAMPT_VEHICLE_DEDUP", true);
-  std::map<uint32_t, std::unordered_map<uint64_t, bool>> seenByMaterial;
+  std::map<std::pair<int64_t, int>, std::unordered_map<uint64_t, bool>> seenByMaterial;
   uint64_t dropped = 0;
   auto vertexKey = [&](uint32_t v) {
     const float *p = &in.positions[size_t(std::min(v, in.vertexCount - 1)) * 3];
@@ -316,10 +452,11 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
            (uint64_t(int64_t(std::lround(p[1] * 2000)) & 0x1FFFFF) << 21) |
            uint64_t(int64_t(std::lround(p[2] * 2000)) & 0x1FFFFF);
   };
-  for (const auto &p : in.primitives) {
+  for (size_t index = 0; index < in.primitives.size(); ++index) {
+    const Primitive &p = in.primitives[index];
     const uint64_t end = std::min<uint64_t>(uint64_t(p.start) + p.count, in.indices.size());
-    auto &list = trianglesByMaterial[p.material];
-    auto &seen = seenByMaterial[p.material];
+    auto &list = trianglesByMaterial[keyOf(index)];
+    auto &seen = seenByMaterial[keyOf(index)];
     for (uint64_t i = p.start; i + 2 < end; i += 3) {
       if (dedup) {
         uint64_t k[3] = {vertexKey(in.indices[i]), vertexKey(in.indices[i + 1]), vertexKey(in.indices[i + 2])};
@@ -335,11 +472,13 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
   }
   if (dropped)
     log("vehicles: vehicle %d: %llu duplicate triangles dropped", id, static_cast<unsigned long long>(dropped));
-  for (auto &[material, list] : trianglesByMaterial) {
+  for (auto &[key, list] : trianglesByMaterial) {
     if (list.empty())
       continue;
     Surface s;
-    s.material = material;
+    s.primitive = key.second;
+    s.material = s.primitive >= 0 ? in.primitives[s.primitive].material : uint32_t(key.first);
+    s.shown = shownMaterial(in, s);
     std::unordered_map<uint32_t, uint32_t> local;
     s.indices.reserve(list.size());
     for (uint32_t v : list) {
@@ -359,43 +498,11 @@ bool build(remixapi_Interface &api, int id, Live &live, const Incoming &in) {
   }
   if (live.surfaces.empty())
     return false;
-  std::vector<remixapi_HardcodedVertex> verts;
-  for (size_t i = 0; i < live.surfaces.size(); ++i) {
-    Surface &s = live.surfaces[i];
-    verts.resize(s.remap.size());
-    for (size_t k = 0; k < s.remap.size(); ++k) {
-      const uint32_t v = s.remap[k];
-      remixapi_HardcodedVertex &hv = verts[k];
-      hv = {};
-      std::memcpy(hv.position, &s.positions[k * 3], sizeof(hv.position));
-      std::memcpy(hv.normal, &s.normals[k * 3], sizeof(hv.normal));
-      if (in.texcoords.size() >= size_t(in.vertexCount) * 2)
-        std::memcpy(hv.texcoord, &in.texcoords[size_t(v) * 2], sizeof(hv.texcoord));
-      hv.color = 0xFFFFFFFF;
-    }
-    remixapi_MeshInfoSurfaceTriangles surf = {};
-    surf.vertices_values = verts.data();
-    surf.vertices_count = verts.size();
-    surf.indices_values = s.indices.data();
-    surf.indices_count = s.indices.size();
-    remixapi_MaterialHandle m = nullptr;
-    if (in.job && in.job->done && s.material < in.job->byMaterialId.size())
-      if (const uint64_t hash = in.job->byMaterialId[s.material])
-        m = g_cache.material(hash);
-    surf.material = m ? m : paint(api);
-    remixapi_MeshInfo info = {};
-    info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
-    info.hash = 0x56454800000000ull ^ (uint64_t(uint32_t(id)) * 0x9E3779B97F4A7C15ull) ^
-                (uint64_t(i) * 0xBF58476D1CE4E5B9ull) ^ in.topology;
-    info.surfaces_values = &surf;
-    info.surfaces_count = 1;
-    if (api.CreateMesh(&info, &s.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
-      s.mesh = nullptr;
+  for (size_t i = 0; i < live.surfaces.size(); ++i)
+    if (!createSurfaceMesh(api, id, live, in, i)) {
       destroy(api, live);
-      log("vehicles: CreateMesh failed for vehicle %d surface %zu", id, i);
       return false;
     }
-  }
   ++g_rebuilds;
   if (live.builtWith) {
     // Coincident triangles across surfaces (same centroid to 1 mm): what z-fights.
@@ -516,6 +623,34 @@ void onPrimitives(int id, bool first, const std::vector<Primitive> &primitives) 
   static int logged = 0;
   if (logged++ < 10)
     log("vehicles: vehicle %d: %zu primitives received (%s chunk)", id, primitives.size(), first ? "first" : "next");
+}
+
+void onMaterials(int id, const std::vector<std::pair<uint32_t, uint32_t>> &materials) {
+  std::lock_guard<std::mutex> g(g_lock);
+  Incoming &in = g_incoming[id];
+  bool changed = false;
+  for (const auto &[primitive, material] : materials)
+    if (primitive < in.primitives.size() && in.primitives[primitive].material != material) {
+      in.primitives[primitive].material = material;
+      changed = true;
+    }
+  if (changed)
+    ++in.materials;
+}
+
+void onLightDefs(int id, std::vector<LightDef> lights) {
+  std::lock_guard<std::mutex> g(g_lock);
+  Incoming &in = g_incoming[id];
+  in.lightDefs = std::move(lights);
+  in.lit.clear();
+  log("vehicles: vehicle %d: %zu light props", id, in.lightDefs.size());
+}
+
+void onLitLights(int id, std::vector<LitLight> lights) {
+  std::lock_guard<std::mutex> g(g_lock);
+  auto it = g_incoming.find(id);
+  if (it != g_incoming.end())
+    it->second.lit = std::move(lights);
 }
 
 void onGeometry(int id, uint32_t seq, uint32_t vertexCount, uint32_t indexCount, uint64_t positions, uint64_t normals,
@@ -645,10 +780,31 @@ void update(remixapi_Interface &api) {
             in.position[0], in.position[1], in.position[2],
             live.worldSpace ? "world-space vertices" : "vertices relative to the vehicle");
       }
+      live.materials = in.materials;
     } else if (live.geometry != in.geometry) {
       updateVertices(api, live, in);
       live.geometry = in.geometry;
     }
+    if (live.materials != in.materials) {
+      // Lights switched: the surfaces whose material changed get a new mesh.
+      live.materials = in.materials;
+      size_t switchedSurfaces = 0;
+      for (size_t i = 0; i < live.surfaces.size(); ++i) {
+        Surface &s = live.surfaces[i];
+        const uint32_t shown = shownMaterial(in, s);
+        if (shown == s.shown)
+          continue;
+        s.shown = shown;
+        static int logged = 0;
+        if (logged++ < 40)
+          log("vehicles: vehicle %d: surface %zu now %s", id, i,
+              shown < in.materialNames.size() ? in.materialNames[shown].c_str() : "?");
+        createSurfaceMesh(api, id, live, in, i);
+        ++switchedSurfaces;
+      }
+      g_switches += switchedSurfaces;
+    }
+    drawLights(api, id, live, in);
     if (live.shownGeometry != live.geometry) {
       // The pose that goes with the shape now shown.
       live.shownGeometry = live.geometry;
@@ -775,10 +931,14 @@ void releaseAll(remixapi_Interface &api) {
 
 std::string status() {
   std::lock_guard<std::mutex> g(g_lock);
-  char line[160];
-  std::snprintf(line, sizeof(line), "vehicles: %zu live, %llu rebuilds, %llu vertex updates, %llu copy faults",
+  size_t lights = 0;
+  for (const auto &[id, live] : g_live)
+    lights += live.lights.size();
+  char line[240];
+  std::snprintf(line, sizeof(line),
+                "vehicles: %zu live, %llu rebuilds, %llu vertex updates, %llu copy faults, %llu material switches, %zu lights",
                 g_live.size(), static_cast<unsigned long long>(g_rebuilds), static_cast<unsigned long long>(g_updates),
-                static_cast<unsigned long long>(g_copyFaults));
+                static_cast<unsigned long long>(g_copyFaults), static_cast<unsigned long long>(g_switches), lights);
   return line;
 }
 

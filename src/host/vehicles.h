@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <remix/remix_c.h>
@@ -15,6 +16,25 @@ namespace beampt::vehicles {
 
 struct Primitive {
   uint32_t start, count, material;
+  // Its material switches (a glow-map mesh's: lights, brake discs): it gets
+  // a surface of its own, and onMaterials updates its material.
+  bool switches = false;
+};
+
+// A light prop (SPOTLIGHT or POINTLIGHT), as jbeam set it up.
+struct LightDef {
+  int pid = 0;
+  bool spot = false;
+  float color[3] = {1, 1, 1};
+  float brightness = 1, range = 10, innerAngle = 40, outerAngle = 45, sourceRadius = -1;
+};
+
+// A lit light this frame: world position, the direction it shines (spot
+// lights), its brightness as a fraction of the jbeam one.
+struct LitLight {
+  int pid = 0;
+  float position[3] = {}, direction[3] = {0, 1, 0};
+  float scale = 1;
 };
 
 // Bridge thread.
@@ -22,6 +42,11 @@ void onNames(int id, const std::string &model, std::vector<std::string> names, c
 // Where vehicle files are read from (once, before vehicles arrive).
 void setInstallDir(const std::string &dir);
 void onPrimitives(int id, bool first, const std::vector<Primitive> &primitives);
+// The switching primitives' current materials: (primitive index, material id).
+void onMaterials(int id, const std::vector<std::pair<uint32_t, uint32_t>> &materials);
+void onLightDefs(int id, std::vector<LightDef> lights);
+// Every frame the vehicle has (or just had) lights on.
+void onLitLights(int id, std::vector<LitLight> lights);
 void onGeometry(int id, uint32_t seq, uint32_t vertexCount, uint32_t indexCount, uint64_t positions, uint64_t normals,
                 uint64_t texcoords, uint64_t indices, const float position[3], const float forward[3],
                 const float up[3]);

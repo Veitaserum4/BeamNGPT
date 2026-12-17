@@ -95,9 +95,52 @@ void handle(char *buf) {
       ss >> id >> first;
       std::vector<vehicles::Primitive> prims;
       vehicles::Primitive p;
-      while (ss >> p.start >> p.count >> p.material)
+      int switches = 0;
+      while (ss >> p.start >> p.count >> p.material >> switches) {
+        p.switches = switches != 0;
         prims.push_back(p);
+      }
       vehicles::onPrimitives(id, first != 0, prims);
+      break;
+    }
+    case 'M': { // M id (primitive material)...: switched materials
+      std::istringstream ss(buf + 1);
+      int id = 0;
+      ss >> id;
+      std::vector<std::pair<uint32_t, uint32_t>> materials;
+      uint32_t primitive = 0, material = 0;
+      while (ss >> primitive >> material)
+        materials.push_back({primitive, material});
+      vehicles::onMaterials(id, materials);
+      break;
+    }
+    case 'J': { // J id count (pid spot r g b brightness range inner outer radius)...: light props
+      std::istringstream ss(buf + 1);
+      int id = 0;
+      size_t count = 0;
+      ss >> id >> count;
+      std::vector<vehicles::LightDef> lights;
+      vehicles::LightDef l;
+      int spot = 0;
+      while (lights.size() < count && ss >> l.pid >> spot >> l.color[0] >> l.color[1] >> l.color[2] >> l.brightness >>
+                                          l.range >> l.innerAngle >> l.outerAngle >> l.sourceRadius) {
+        l.spot = spot != 0;
+        lights.push_back(l);
+      }
+      vehicles::onLightDefs(id, std::move(lights));
+      break;
+    }
+    case 'O': { // O id count (pid x y z dx dy dz brightness)...: lit lights, every frame
+      std::istringstream ss(buf + 1);
+      int id = 0;
+      size_t count = 0;
+      ss >> id >> count;
+      std::vector<vehicles::LitLight> lit;
+      vehicles::LitLight l;
+      while (lit.size() < count && ss >> l.pid >> l.position[0] >> l.position[1] >> l.position[2] >> l.direction[0] >>
+                                       l.direction[1] >> l.direction[2] >> l.scale)
+        lit.push_back(l);
+      vehicles::onLitLights(id, std::move(lit));
       break;
     }
     case 'G': { // G id seq vertices indices positions normals texcoords indices x y z (addresses in hex)

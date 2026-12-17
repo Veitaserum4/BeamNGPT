@@ -7,6 +7,16 @@
 //   C x y z qx qy qz qw fovYDeg   the same as a quaternion (x, y, z, w)
 //   L /levels/<name>/            a level started
 //   U                            the level ended
+// Vehicles (see vehicles.h):
+//   N id model|paint|material...           material names, by material id
+//   P id first (start count material switches)...   primitives (switches: 1 for a
+//                                          glow mesh's, whose material changes)
+//   G id seq ...                           a mesh readback (array addresses)
+//   T id x y z fx fy fz ux uy uz           the live pose (every frame)
+//   M id (primitive material)...           switching primitives' materials, on change
+//   J id count (pid spot r g b brightness range inner outer radius)...   light props
+//   O id count (pid x y z dx dy dz brightness)...   lit lights (each frame, while any)
+//   X id                                   the vehicle is gone
 namespace beampt::bridge {
 // Starts the receiver thread once (any thread).
 void start();

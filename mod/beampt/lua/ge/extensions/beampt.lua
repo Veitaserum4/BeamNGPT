@@ -41,56 +41,8 @@ local function sendLevel(path)
   if dir and connect() then udp:send('L ' .. dir) end
 end
 
--- BeamNG's own frame is dropped while the layer renders, but its textures,
--- shadow maps and reflection cubes still sit in VRAM, and with OpenRemix in
--- the same process that oversubscribes the GPU (passes run several times
--- slower once Windows starts evicting). So while the layer is present the
--- game's GPU-heavy settings drop to their lowest, at runtime only: the
--- values the options menu saved are left alone, and are applied again
--- whenever the settings change, so this runs after every apply.
--- The layer owns the bridge port, so a port that cannot be bound means the
--- layer is in the process.
-local function layerPresent()
-  if not socket then return false end
-  local probe = socket.udp()
-  if not probe then return false end
-  local ok = probe:setsockname('127.0.0.1', port)
-  probe:close()
-  return not ok
-end
-
-local reduced = {
-  ['$pref::Video::textureReductionLevel'] = 2,
-  ['$pref::Reflect::refractTexScale'] = 0.5,
-  ['$pref::Shadows::disable'] = 2,
-  ['$pref::Shadows::textureScalar'] = 0.25,
-  ['$pref::BeamNGVehicle::dynamicReflection::enabled'] = false,
-  ['$pref::BeamNGVehicle::dynamicReflection::textureSize'] = 128,
-  ['$pref::BeamNGVehicle::dynamicMirrors::enabled'] = false,
-  ['$pref::BeamNGVehicle::dynamicMirrors::textureSize'] = 128,
-  ['$pref::Water::disableTrueReflections'] = true,
-}
-
-local function reduceGameRendering()
-  if not M.reduceGame or not VariableRegistry or not layerPresent() then return end
-  local textures = false
-  local changed = {}
-  for name, value in pairs(reduced) do
-    local now = VariableRegistry.get(name)
-    if tostring(now) ~= tostring(value) then
-      VariableRegistry.set(name, value)
-      changed[#changed + 1] = name .. ' ' .. tostring(now) .. ' -> ' .. tostring(value)
-      if name == '$pref::Video::textureReductionLevel' then textures = true end
-    end
-  end
-  if #changed == 0 then return end
-  log('I', logTag, 'game rendering reduced for the BeamPT layer: ' .. table.concat(changed, ', '))
-  if textures and reloadTextures then reloadTextures() end
-end
-
 local function onExtensionLoaded()
   connect()
-  reduceGameRendering()
   -- Loaded while a level is already running (mod enabled mid-session).
   local mission = getMissionFilename and getMissionFilename() or ''
   if mission ~= '' then sendLevel(mission) end
@@ -98,7 +50,6 @@ end
 
 local function onClientPostStartMission(levelPath)
   log('I', logTag, 'level started: ' .. tostring(levelPath))
-  reduceGameRendering()
   sendLevel(levelPath)
 end
 
@@ -139,11 +90,31 @@ local function allVehicles()
   return list
 end
 
+-- A jbeam colour: a table (r, g, b in 0..255, or 1..3) or "r g b a".
+local function colour(c)
+  if type(c) == 'table' then
+    return (c.r or c[1] or 255) / 255, (c.g or c[2] or 255) / 255, (c.b or c[3] or 255) / 255
+  elseif type(c) == 'string' then
+    local r, g, b = c:match('([%d%.]+)%s+([%d%.]+)%s+([%d%.]+)')
+    if r then return tonumber(r) / 255, tonumber(g) / 255, tonumber(b) / 255 end
+  end
+  return 1, 1, 1
+end
+
 local function sendTopology(id, st, mesh, veh)
   -- material names, by material id
   local names = veh.getMaterialNames and veh:getMaterialNames() or {}
   local parts = {}
   for i = 1, #names do parts[i] = tostring(names[i]) end
+  -- Lights: the meshes with glow-map switches (jbeam materials.lua), whose
+  -- primitives change material as the lights do, and the light props.
+  local data = core_vehicle_manager and core_vehicle_manager.getVehicleData and core_vehicle_manager.getVehicleData(id)
+  local vdata = data and data.vdata
+  local triggers = vdata and vdata._materials and vdata._materials.triggers or {}
+  local glowMeshes = {}
+  for _, t in ipairs(triggers) do
+    if type(t.mesh) == 'string' then glowMeshes[t.mesh] = true end
+  end
   -- the paint colour (instanceDiffuse materials): ColorF (r g b) or Point4F (x y z)
   local c = veh.color
   local paint = '1 1 1'
@@ -151,20 +122,48 @@ local function sendTopology(id, st, mesh, veh)
     paint = format('%.4f %.4f %.4f', c.r or c.x or 1, c.g or c.y or 1, c.b or c.z or 1)
   end
   udp:send('N ' .. id .. ' ' .. (veh.getPath and veh:getPath() or '') .. '|' .. paint .. '|' .. table.concat(parts, '|'))
-  -- primitives of every flexmesh: start, count, material
+  local lights = {}
+  local props = vdata and vdata.props
+  st.lightProps = {}
+  if props then
+    for i = 0, 100000 do
+      local p = props[i]
+      if p == nil then break end
+      if p.pid and (p.mesh == 'SPOTLIGHT' or p.mesh == 'POINTLIGHT') then
+        local r, g, b = colour(p.lightColor)
+        lights[#lights + 1] = format('%d %d %.4f %.4f %.4f %.4f %.3f %.2f %.2f %.4f', p.pid,
+          p.mesh == 'SPOTLIGHT' and 1 or 0, r, g, b, p.lightBrightness or 1, p.lightRange or 10,
+          p.lightInnerAngle or 40, p.lightOuterAngle or 45, p.lightSourceRadius or -1)
+        st.lightProps[p.pid] = true
+      end
+    end
+  end
+  udp:send('J ' .. id .. ' ' .. #lights .. (#lights > 0 and (' ' .. table.concat(lights, ' ')) or ''))
+  -- the vehicle's Lua reports which of them are on (lua/vehicle/extensions/beamptLights.lua)
+  veh:queueLuaCommand("extensions.load('beamptLights') if beamptLights then beamptLights.resend() end")
+  st.lit = {}
+  -- primitives of every flexmesh: start, count, material, and whether its
+  -- material switches (1: a glow mesh's). The glow meshes' primitives are
+  -- read again after each readback (switchedMaterials).
   local prims = {}
+  st.glowFlex = {}
   for f = 0, mesh.flexmeshesCount - 1 do
     local flex = mesh:flexmeshes(f)
     local n = flex.primitivesCount
+    local name = flex.meshName
+    if type(name) == 'cdata' then name = name ~= nil and ffi.string(name) or '' end
+    local glow = glowMeshes[tostring(name or '')] and n > 0
+    if glow then st.glowFlex[#st.glowFlex + 1] = {f = f, base = #prims, n = n, arr = ffi.new('gpuPrimitive_t[?]', n)} end
     if n > 0 then
       local arr = ffi.new('gpuPrimitive_t[?]', n)
       if flex:primitivesGet(arr) then
         for k = 0, n - 1 do
-          prims[#prims + 1] = format('%d %d %d', arr[k].startIndex, arr[k].indexCount, arr[k].materialId)
+          prims[#prims + 1] = format('%d %d %d %d', arr[k].startIndex, arr[k].indexCount, arr[k].materialId, glow and 1 or 0)
         end
       end
     end
   end
+  st.glowMaterials = nil
   -- datagrams stay under 60 KB: primitives go in chunks
   local chunk = {}
   local first = true
@@ -178,8 +177,67 @@ local function sendTopology(id, st, mesh, veh)
     if #chunk >= 2000 then flush() end
   end
   if #chunk > 0 or first then flush() end
-  diag(format('vehicle %d: %d vertices, %d indices, %d flexmeshes, %d props, %d primitives, %d materials',
-    id, mesh.verticesCount, mesh.indicesCount, mesh.flexmeshesCount, mesh.propmeshesCount, #prims, #names))
+  diag(format('vehicle %d: %d vertices, %d indices, %d flexmeshes, %d props, %d primitives, %d materials, %d glow meshes, %d lights',
+    id, mesh.verticesCount, mesh.indicesCount, mesh.flexmeshesCount, mesh.propmeshesCount, #prims, #names, #st.glowFlex, #lights))
+end
+
+-- After a readback: the glow meshes' primitives' materials (the engine's
+-- material switches: lights, glowing brake discs), sent when they change as
+-- 'M id index material ...' (index in the topology's primitive order).
+local function switchedMaterials(id, st, mesh)
+  if not st.glowFlex or #st.glowFlex == 0 then return end
+  local parts = {}
+  for _, g in ipairs(st.glowFlex) do
+    if g.f < mesh.flexmeshesCount then
+      local flex = mesh:flexmeshes(g.f)
+      if flex.primitivesCount == g.n and flex:primitivesGet(g.arr) then
+        for k = 0, g.n - 1 do
+          parts[#parts + 1] = (g.base + k) .. ' ' .. g.arr[k].materialId
+        end
+      end
+    end
+  end
+  local line = table.concat(parts, ' ')
+  if line ~= st.glowMaterials then
+    st.glowMaterials = line
+    udp:send('M ' .. id .. ' ' .. line)
+  end
+end
+
+-- From the vehicle's Lua (beamptLights): the light props that are lit
+-- ("pid:brightness,...").
+local function vehicleLights(id, lights)
+  local st = vehicles[id]
+  if not st or not udp then return end
+  st.lit = {}
+  for pid, scale in string.gmatch(lights or '', '(%d+):([%d%.]+)') do
+    st.lit[#st.lit + 1] = {tonumber(pid), tonumber(scale)}
+  end
+end
+M.vehicleLights = vehicleLights
+
+-- The lit lights where the engine has them this frame: 'O id count' then
+-- pid x y z dx dy dz brightness for each (world space; spot lights shine
+-- along the prop's +Y).
+local unitY = vec3(0, 1, 0)
+local function litLights(id, st, veh)
+  if not st.lightProps then return end
+  local entries = {}
+  if st.lit and #st.lit > 0 and veh.getProp then
+    local p = vec3(veh:getPosition())
+    for _, l in ipairs(st.lit) do
+      local prop = veh:getProp(l[1])
+      if prop then
+        local m = prop:getLiveTransformWorld()
+        local o = vec3(m:getColumn(3)) + p
+        local d = quat(m:toQuatF()) * unitY
+        entries[#entries + 1] = format('%d %.4f %.4f %.4f %.5f %.5f %.5f %.3f', l[1], o.x, o.y, o.z, d.x, d.y, d.z, l[2])
+      end
+    end
+  end
+  if #entries == 0 and st.sentNoLights then return end
+  st.sentNoLights = #entries == 0
+  M.framePoses[#M.framePoses + 1] = 'O ' .. id .. ' ' .. #entries .. (#entries > 0 and (' ' .. table.concat(entries, ' ')) or '')
 end
 
 local function readMesh(id, st, mesh, veh)
@@ -198,6 +256,7 @@ local function readMesh(id, st, mesh, veh)
     st.seq = 0
     sendTopology(id, st, mesh, veh)
   end
+  switchedMaterials(id, st, mesh)
   st.slot = 1 - st.slot
   local v = st.vertices[st.slot + 1]
   local n = st.normals and st.normals[st.slot + 1] or nil
@@ -266,6 +325,11 @@ local function updateVehicles(cx, cy, cz)
       local p, f, u = veh:getPosition(), veh:getDirectionVector(), veh:getDirectionVectorUp()
       M.framePoses[#M.framePoses + 1] = format('T %d %.4f %.4f %.4f %.5f %.5f %.5f %.5f %.5f %.5f', id, p.x, p.y, p.z,
         f.x, f.y, f.z, u.x, u.y, u.z)
+      local okLights, errLights = pcall(litLights, id, st, veh)
+      if not okLights and not st.lightsWarned then
+        st.lightsWarned = true
+        diag('vehicle ' .. id .. ' lights error: ' .. tostring(errLights))
+      end
     end
     -- Readbacks pipelined: one started per frame, up to four in flight, each
     -- with the pose it was requested at. Consume at most one ready readback
@@ -366,11 +430,26 @@ local function sendWeather()
     number('getWindSpeed'), wx, wy, number('getFogDensity'), number('getFogAtmosphereHeight'), math.max(drops, 0)))
 end
 
+-- Dev aid: Lua in <user folder>/beampt.request runs once (then the file is
+-- removed), checked about once a second; for scripted tests, e.g. lights on:
+--   be:getPlayerVehicle(0):queueLuaCommand('electrics.setLightsState(1)')
+local nextRequest = 0
+local function devRequest()
+  local now = os.clock()
+  if now < nextRequest then return end
+  nextRequest = now + 1
+  if not FS or not FS:fileExists('/beampt.request') then return end
+  local code = readFile('/beampt.request')
+  FS:removeFile('/beampt.request')
+  if not code or code == '' then return end
+  local f, err = load(code, 'beampt.request')
+  local ok, result = false, err
+  if f then ok, result = pcall(f) end
+  diag('request: ' .. (ok and 'ran' or 'failed') .. (result ~= nil and (': ' .. tostring(result)) or ''))
+end
+
 local function onPreRender()
-  if M.reduceAt and os.clock() >= M.reduceAt then
-    M.reduceAt = nil
-    reduceGameRendering()
-  end
+  pcall(devRequest)
   if not udp or not core_camera then return end
   local ok, x, y, z = pcall(core_camera.getPositionXYZ)
   if not ok or not x then return end
@@ -412,11 +491,6 @@ M.onExtensionLoaded = onExtensionLoaded
 M.onClientPostStartMission = onClientPostStartMission
 M.onClientEndMission = onClientEndMission
 M.onPreRender = onPreRender
--- After the options menu (or anything else) applied the settings.
--- Deferred a second: the settings modules' own apply may run after this hook.
-M.onSettingsChanged = function() M.reduceAt = os.clock() + 1 end
--- extensions.beampt.reduceGame = false keeps the game's settings as they are.
-M.reduceGame = true
 M.traceOrigin = 0
 M.sendNormals = false
 M.framePoses = {}
