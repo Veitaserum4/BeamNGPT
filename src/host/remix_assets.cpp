@@ -575,6 +575,42 @@ uint64_t Preparer::water(const scene::Water &w, float &metresPerUv, WaterMedium 
   return hash;
 }
 
+uint64_t Preparer::foam(const scene::Water &w) {
+  const uint64_t hash = fnv("foam#" + w.foamTex, 0x464F414Dull);
+  if (m_materials.count(hash))
+    return hash;
+  uint64_t albedo = texture(w.foamTex, true);
+  if (!albedo && !w.foamTexLevel.empty() && w.foamTexLevel != w.foamTex)
+    albedo = texture(w.foamTexLevel, true);
+  if (!albedo) {
+    log("%s: water %s: no foam texture %s", m_tag, w.name.c_str(), w.foamTex.c_str());
+    return 0;
+  }
+  m_materials.insert(hash);
+  MaterialData item;
+  item.hash = hash;
+  item.material.name = "foam";
+  item.material.roughnessFactor = 0.8f;
+  item.albedo = albedo;
+  m_onMaterial(std::move(item));
+  return hash;
+}
+
+uint64_t Preparer::wetGround() {
+  const uint64_t hash = fnv("wet-ground", 0x574554ull);
+  if (m_materials.count(hash))
+    return hash;
+  m_materials.insert(hash);
+  MaterialData item;
+  item.hash = hash;
+  item.material.name = "wet ground";
+  // Black over the ground by the darkening: its colour times 1 - darkening.
+  item.material.baseColorFactor[0] = item.material.baseColorFactor[1] = item.material.baseColorFactor[2] = 0;
+  item.material.roughnessFactor = 0.3f;
+  m_onMaterial(std::move(item));
+  return hash;
+}
+
 void Cache::createTexture(remixapi_Interface &api, TextureData &t) {
   if (m_textures.count(t.hash))
     return;

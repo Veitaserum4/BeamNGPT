@@ -16,7 +16,7 @@ src_inc = include_directories('src')
 
 # CPU-only level reader: no Vulkan, no Remix.
 level_lib = static_library('beampt_level',
-  'src/level/json.cpp', 'src/level/vfs.cpp', 'src/level/scene.cpp', 'src/level/terrain.cpp',
+  'src/level/json.cpp', 'src/level/vfs.cpp', 'src/level/scene.cpp', 'src/level/terrain.cpp', 'src/level/shore.cpp',
   'src/level/shape.cpp', 'src/level/materials.cpp', 'src/level/stb_impl.cpp',
   'third_party/pugixml/pugixml.cpp',
   include_directories: [src_inc, third_party_inc])

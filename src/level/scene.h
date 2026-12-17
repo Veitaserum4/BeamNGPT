@@ -72,6 +72,16 @@ struct Water {
   float waveMagnitude = 1;
   float undulateMaxDist = 50;
   float specularPower = 48;
+  // Shore foam (waterP.hlsl): foamTex, every foamScale metres (its most
+  // opaque layer's), in water up to foamMaxDepth deep, times
+  // overallFoamOpacity.
+  std::string foamTex;
+  std::string foamTexLevel; // the level's own copy (art/water/<name>): core/ is not shipped
+  float foamScale = 1;
+  float foamMaxDepth = 2, foamOpacity = 1;
+  // What is under the surface darkens with its depth: by wetDarkening at
+  // wetDepth and below (underwaterFog.h.hlsl).
+  float wetDepth = 1.5f, wetDarkening = 0.2f;
 };
 
 struct Sun {

@@ -27,6 +27,7 @@
 #include "level/materials.h"
 #include "level/scene.h"
 #include "level/shape.h"
+#include "level/shore.h"
 #include "level/terrain.h"
 #include "level/vfs.h"
 
@@ -43,9 +44,14 @@ struct MeshItem {
   std::vector<uint64_t> materialHashes; // per surface (0: fallback)
   std::vector<scene::Transform> instances;
   bool doubleSided = true;
-  // A terrain layer's sheets over the layers below (terrain::Chunk::overlays):
-  // blended by their coverage, as SourcePT draws a displacement's second layer.
-  bool terrainOverlay = false;
+  // Sheets blended by their coverage over what is below:
+  //   TerrainLayer: a terrain layer's over the layers below
+  //     (terrain::Chunk::overlays), as SourcePT draws a displacement's second
+  //     layer; the coverage its material's.
+  //   Wet: wet ground over the terrain; the coverage the vertices' alpha.
+  //   Foam: shore foam over the water; the texture's alpha times 4 x the
+  //     vertices' (BeamNG's opacities reach past 1).
+  enum class Sheet { None, TerrainLayer, Wet, Foam } sheet = Sheet::None;
 };
 struct SunItem {
   float direction[3], radiance[3];
@@ -179,6 +185,222 @@ void setStatus(Shared &s, std::string text) {
 }
 
 // Reads a level and queues everything it draws. Worker thread.
+
+// A body of water, for the sheets at its shore.
+struct ShoreWater {
+  const scene::Water *water;
+  WaterVolume volume;
+};
+// A terrain triangle near water.
+struct ShoreTriangle {
+  float position[3][3], normal[3][3];
+};
+
+// A body of water's surface height over (x, y), and its extent ({x0, y0,
+// x1, y1}; planes everywhere).
+shore::Surface surfaceOf(const ShoreWater &sw, float bounds[4]) {
+  const WaterVolume &v = sw.volume;
+  bounds[0] = bounds[1] = -1e30f;
+  bounds[2] = bounds[3] = 1e30f;
+  if (v.kind == scene::Water::Kind::Plane) {
+    const float z = v.z;
+    return [z](float, float, float &out) {
+      out = z;
+      return true;
+    };
+  }
+  if (v.kind == scene::Water::Kind::Block) {
+    // Its top: the plane through its position along its local up.
+    const scene::Transform &t = sw.water->transform;
+    static const float up[3] = {0, 0, 1}, origin[3] = {0, 0, 0};
+    float p0[3], n[3];
+    t.apply(origin, p0);
+    t.applyDir(up, n);
+    if (std::fabs(n[2]) < 1e-6f)
+      return [](float, float, float &) { return false; };
+    bounds[0] = bounds[1] = 1e30f;
+    bounds[2] = bounds[3] = -1e30f;
+    for (const float cx : {-0.5f, 0.5f})
+      for (const float cy : {-0.5f, 0.5f}) {
+        const float local[3] = {cx, cy, 0};
+        float p[3];
+        t.apply(local, p);
+        bounds[0] = std::min(bounds[0], p[0]), bounds[1] = std::min(bounds[1], p[1]);
+        bounds[2] = std::max(bounds[2], p[0]), bounds[3] = std::max(bounds[3], p[1]);
+      }
+    const scene::Transform toLocal = v.toLocal;
+    return [=](float x, float y, float &out) {
+      out = p0[2] - (n[0] * (x - p0[0]) + n[1] * (y - p0[1])) / n[2];
+      const float world[3] = {x, y, out};
+      float l[3];
+      toLocal.apply(world, l);
+      return std::fabs(l[0]) <= 0.5f && std::fabs(l[1]) <= 0.5f;
+    };
+  }
+  // A river: its nearest segment's height, within its width.
+  bounds[0] = bounds[1] = 1e30f;
+  bounds[2] = bounds[3] = -1e30f;
+  for (const auto &r : v.river) {
+    bounds[0] = std::min(bounds[0], r[0] - r[3]), bounds[1] = std::min(bounds[1], r[1] - r[3]);
+    bounds[2] = std::max(bounds[2], r[0] + r[3]), bounds[3] = std::max(bounds[3], r[1] + r[3]);
+  }
+  const auto *river = &v.river;
+  return [river](float x, float y, float &out) {
+    float best = 1e30f;
+    bool found = false;
+    for (size_t i = 0; i + 1 < river->size(); ++i) {
+      const auto &a = (*river)[i], &b = (*river)[i + 1];
+      const float dx = b[0] - a[0], dy = b[1] - a[1], length2 = dx * dx + dy * dy;
+      const float t = length2 > 0 ? std::clamp(((x - a[0]) * dx + (y - a[1]) * dy) / length2, 0.0f, 1.0f) : 0;
+      const float ex = a[0] + dx * t - x, ey = a[1] + dy * t - y, d2 = ex * ex + ey * ey;
+      const float half = a[3] + (b[3] - a[3]) * t;
+      if (d2 <= half * half && d2 < best) {
+        best = d2;
+        out = a[2] + (b[2] - a[2]) * t;
+        found = true;
+      }
+    }
+    return found;
+  };
+}
+
+// The sheets at the shores: wet ground over the terrain the water covers (and
+// a band up the shore the waves wet), foam over the water where it is
+// shallow. Cut by depth (shore::slice) so BeamNG's curves hold across large
+// flat triangles; meshes by 256 m cells.
+void buildShore(Shared &shared, assets::Preparer &preparer, const std::vector<ShoreWater> &waters,
+                const std::vector<ShoreTriangle> &triangles, float wetMaxDepth) {
+  if (waters.empty() || triangles.empty())
+    return;
+  auto envFloat = [](const char *name, float fallback) {
+    char v[32];
+    return GetEnvironmentVariableA(name, v, sizeof(v)) ? float(std::atof(v)) : fallback;
+  };
+  static const float foamLift = envFloat("BEAMPT_FOAM_LIFT", 0.02f);
+  static const float foamScale = std::max(0.0f, envFloat("BEAMPT_FOAM_SCALE", 1.0f));
+  static const float wetBandOverride = envFloat("BEAMPT_WET_BAND", -1.0f);
+  static const float wetScale = std::max(0.0f, envFloat("BEAMPT_WET_SCALE", 1.0f));
+  constexpr float cell = 256;
+  const auto started = std::chrono::steady_clock::now();
+  uint32_t index = 0;
+  for (const auto &sw : waters) {
+    const scene::Water &w = *sw.water;
+    const uint32_t waterIndex = index++;
+    float bounds[4];
+    const shore::Surface surface = surfaceOf(sw, bounds);
+    // The waves' reach up the shore (their summed height) and a little more.
+    float waves = 0;
+    if (w.kind == scene::Water::Kind::Plane)
+      for (const auto &wave : w.waves)
+        waves += std::fabs(wave.magnitude * w.waveMagnitude);
+    const float band = wetBandOverride >= 0 ? wetBandOverride : 0.15f + std::min(waves, 1.0f);
+    const float darkening = std::clamp(w.wetDarkening * wetScale, 0.0f, 1.0f);
+    // Wet ground to where the water hides it (its fog), at most wetMaxDepth.
+    const float deep = std::max(std::min(wetMaxDepth, sw.volume.medium.fogEnd), w.wetDepth + 0.5f);
+    std::vector<float> wetLevels = {-band, 0, std::max(w.wetDepth, 0.01f), deep * 0.75f, deep};
+    std::sort(wetLevels.begin(), wetLevels.end());
+    wetLevels.erase(std::unique(wetLevels.begin(), wetLevels.end(),
+                                [](float a, float b) { return std::fabs(a - b) < 1e-3f; }),
+                    wetLevels.end());
+    const float foamDepth = w.foamMaxDepth;
+    std::vector<float> foamLevels;
+    for (int k = 0; k <= 8; ++k)
+      foamLevels.push_back(foamDepth * k / 8);
+    foamLevels.push_back(foamDepth * std::sqrt(0.2f)); // the peak (foamAmount 0.8)
+    std::sort(foamLevels.begin(), foamLevels.end());
+    const float foamOpacity = w.foamOpacity * foamScale;
+    const uint64_t wetMaterial = darkening > 0.001f ? preparer.wetGround() : 0;
+    const uint64_t foamMaterial = foamOpacity > 0.001f && foamDepth > 0.01f ? preparer.foam(w) : 0;
+    std::map<std::pair<int, int>, mesh::Surface> wet, foam;
+    std::vector<shore::Vertex> pieces;
+    size_t wetTriangles = 0, foamTriangles = 0;
+    auto emit = [&](std::map<std::pair<int, int>, mesh::Surface> &cells, const shore::Vertex *v, const float alpha[3],
+                    bool flat) {
+      const float cx = (v[0].position[0] + v[1].position[0] + v[2].position[0]) / 3,
+                  cy = (v[0].position[1] + v[1].position[1] + v[2].position[1]) / 3;
+      mesh::Surface &s = cells[{int(std::floor(cx / cell)), int(std::floor(cy / cell))}];
+      const uint32_t base = uint32_t(s.vertices.size());
+      for (int k = 0; k < 3; ++k) {
+        mesh::Vertex out{};
+        std::memcpy(out.position, v[k].position, sizeof(out.position));
+        if (flat) {
+          // On the water: its surface over this point, lifted.
+          out.position[2] = v[k].position[2] + v[k].depth + foamLift;
+          out.normal[2] = 1;
+          out.uv[0] = out.position[0] / std::max(w.foamScale, 0.05f);
+          out.uv[1] = out.position[1] / std::max(w.foamScale, 0.05f);
+        } else {
+          const float *n = v[k].normal;
+          const float length = std::max(std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), 1e-6f);
+          for (int c = 0; c < 3; ++c)
+            out.normal[c] = n[c] / length;
+          out.uv[0] = out.position[0];
+          out.uv[1] = out.position[1];
+        }
+        out.color = (uint32_t(std::lround(std::clamp(alpha[k], 0.0f, 1.0f) * 255)) << 24) | 0x00FFFFFFu;
+        s.vertices.push_back(out);
+      }
+      s.indices.insert(s.indices.end(), {base, base + 1, base + 2});
+    };
+    for (const auto &t : triangles) {
+      const float x0 = std::min({t.position[0][0], t.position[1][0], t.position[2][0]}),
+                  x1 = std::max({t.position[0][0], t.position[1][0], t.position[2][0]}),
+                  y0 = std::min({t.position[0][1], t.position[1][1], t.position[2][1]}),
+                  y1 = std::max({t.position[0][1], t.position[1][1], t.position[2][1]});
+      if (x1 < bounds[0] || y1 < bounds[1] || x0 > bounds[2] || y0 > bounds[3])
+        continue;
+      if (wetMaterial) {
+        pieces.clear();
+        shore::slice(t.position, t.normal, surface, wetLevels, pieces);
+        for (size_t i = 0; i + 2 < pieces.size(); i += 3) {
+          float alpha[3];
+          for (int k = 0; k < 3; ++k)
+            alpha[k] = shore::wetAmount(pieces[i + k].depth, w.wetDepth, darkening, band, deep);
+          if (alpha[0] < 0.002f && alpha[1] < 0.002f && alpha[2] < 0.002f)
+            continue;
+          emit(wet, &pieces[i], alpha, false);
+          ++wetTriangles;
+        }
+      }
+      if (foamMaterial) {
+        pieces.clear();
+        shore::slice(t.position, nullptr, surface, foamLevels, pieces);
+        for (size_t i = 0; i + 2 < pieces.size(); i += 3) {
+          float alpha[3];
+          // Times the texture's alpha x 4 (InstanceInfoBlendEXT modulate4x):
+          // BeamNG's saturate(amount x opacity x alpha) for opacities to 4.
+          for (int k = 0; k < 3; ++k)
+            alpha[k] = shore::foamAmount(pieces[i + k].depth, foamDepth) * foamOpacity / 4;
+          if (alpha[0] < 0.002f && alpha[1] < 0.002f && alpha[2] < 0.002f)
+            continue;
+          emit(foam, &pieces[i], alpha, true);
+          ++foamTriangles;
+        }
+      }
+    }
+    for (auto *cells : {&wet, &foam}) {
+      const bool isFoam = cells == &foam;
+      for (auto &[key, s] : *cells) {
+        MeshItem item;
+        item.hash = fnv("shore#" + std::string(isFoam ? "foam#" : "wet#") + std::to_string(waterIndex) + "#" +
+                        std::to_string(key.first) + "," + std::to_string(key.second));
+        item.sheet = isFoam ? MeshItem::Sheet::Foam : MeshItem::Sheet::Wet;
+        s.material = isFoam ? "foam" : "wet ground";
+        item.materialHashes.push_back(isFoam ? foamMaterial : wetMaterial);
+        item.surfaces.push_back(std::move(s));
+        item.instances.push_back(scene::Transform{});
+        push(shared, std::move(item));
+      }
+    }
+    log("world: shore of %s: wet ground %zu triangles (darkening %.2f at %.2f m, from %.2f m up the shore to %.1f m "
+        "down), foam %zu triangles (to %.2f m deep, opacity %.2f, every %.1f m)",
+        w.name.empty() ? "water" : w.name.c_str(), wetTriangles, darkening, w.wetDepth, band, deep, foamTriangles,
+        foamDepth, foamOpacity, w.foamScale);
+  }
+  log("world: shore sheets from %zu terrain triangles in %.0f ms", triangles.size(),
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+}
+
 void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t generation) {
   const auto t0 = std::chrono::steady_clock::now();
   auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -235,6 +457,39 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     return preparer.material(name, terrainMaterial);
   };
 
+  // The terrain near water (its triangles, for the shore's sheets): from the
+  // deepest the sheets reach below the lowest surface to the wet band above
+  // the highest.
+  static const bool shoreEnabled = [] {
+    char v[8];
+    return !(GetEnvironmentVariableA("BEAMPT_SHORE", v, sizeof(v)) && v[0] == '0');
+  }();
+  static const float wetMaxDepth = [] {
+    char v[16];
+    return GetEnvironmentVariableA("BEAMPT_WET_MAX_DEPTH", v, sizeof(v)) ? std::max(0.5f, float(std::atof(v))) : 8.0f;
+  }();
+  float shoreLow = 1e30f, shoreHigh = -1e30f;
+  for (const auto &w : shoreEnabled ? level.waters : std::vector<scene::Water>{}) {
+    float zs[2] = {w.transform.m[2][3], w.transform.m[2][3]};
+    if (w.kind == scene::Water::Kind::Block) {
+      // Its top's corners.
+      zs[0] = 1e30f, zs[1] = -1e30f;
+      for (const float cx : {-0.5f, 0.5f})
+        for (const float cy : {-0.5f, 0.5f}) {
+          const float local[3] = {cx, cy, 0};
+          float p[3];
+          w.transform.apply(local, p);
+          zs[0] = std::min(zs[0], p[2]), zs[1] = std::max(zs[1], p[2]);
+        }
+    } else if (w.kind == scene::Water::Kind::River) {
+      zs[0] = 1e30f, zs[1] = -1e30f;
+      for (const auto &n : w.nodes)
+        zs[0] = std::min(zs[0], n[2]), zs[1] = std::max(zs[1], n[2]);
+    }
+    shoreLow = std::min(shoreLow, zs[0] - std::max({wetMaxDepth, w.foamMaxDepth, w.wetDepth}) - 0.5f);
+    shoreHigh = std::max(shoreHigh, zs[1] + 2.0f);
+  }
+  std::vector<ShoreTriangle> shoreTriangles;
   // Terrain: one mesh per chunk, UVs in the material's texture repeats.
   uint32_t chunkIndex = 0;
   bool haveCentre = false;
@@ -287,6 +542,22 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     }
     for (auto &chunk : chunks) {
       const std::string name = t.file + "#chunk" + std::to_string(chunkIndex++);
+      if (shoreLow < shoreHigh)
+        for (const auto &surface : chunk.surfaces)
+          for (size_t i = 0; i + 2 < surface.indices.size(); i += 3) {
+            const mesh::Vertex *v[3] = {&surface.vertices[surface.indices[i]],
+                                        &surface.vertices[surface.indices[i + 1]],
+                                        &surface.vertices[surface.indices[i + 2]]};
+            if (std::max({v[0]->position[2], v[1]->position[2], v[2]->position[2]}) < shoreLow ||
+                std::min({v[0]->position[2], v[1]->position[2], v[2]->position[2]}) > shoreHigh)
+              continue;
+            ShoreTriangle t;
+            for (int k = 0; k < 3; ++k) {
+              std::memcpy(t.position[k], v[k]->position, sizeof(t.position[k]));
+              std::memcpy(t.normal[k], v[k]->normal, sizeof(t.normal[k]));
+            }
+            shoreTriangles.push_back(t);
+          }
       // A surface per layer, its coordinates in its layer's repeats
       // (assets::Preparer::terrainLayers); the sheets after the opaque ones.
       for (const bool overlay : {false, true}) {
@@ -295,7 +566,7 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
           continue;
         MeshItem item;
         item.hash = fnv(overlay ? name + "#layers" : name);
-        item.terrainOverlay = overlay;
+        item.sheet = overlay ? MeshItem::Sheet::TerrainLayer : MeshItem::Sheet::None;
         for (auto &surface : surfaces) {
           const auto found = layerByName.find(surface.material);
           const assets::TerrainLayer layer = found != layerByName.end() ? found->second : assets::TerrainLayer{};
@@ -344,7 +615,10 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     return !(GetEnvironmentVariableA("BEAMPT_WATER", v, sizeof(v)) && v[0] == '0');
   }();
   uint32_t waterIndex = 0;
-  for (const auto &w : waterEnabled ? level.waters : std::vector<scene::Water>{}) {
+  std::vector<ShoreWater> shoreWaters; // for the shore's sheets
+  static const std::vector<scene::Water> noWaters;
+  // (By pointer: shoreWaters keeps pointers into the level's list.)
+  for (const auto &w : *(waterEnabled ? &level.waters : &noWaters)) {
     float metresPerUv = 1;
     WaterVolume volume;
     volume.kind = w.kind;
@@ -379,6 +653,7 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
       ocean.waveMagnitude = w.waveMagnitude;
       ocean.undulateMaxDist = std::max(w.undulateMaxDist, 1.0f);
       volume.z = ocean.z;
+      shoreWaters.push_back({&w, volume});
       push(*shared, std::move(ocean));
       std::lock_guard<std::mutex> guard(shared->lock);
       shared->waters.push_back(std::move(volume));
@@ -466,11 +741,13 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     item.instances.push_back(scene::Transform{});
     item.doubleSided = true;
     push(*shared, std::move(item));
+    shoreWaters.push_back({&w, volume});
     std::lock_guard<std::mutex> guard(shared->lock);
     shared->waters.push_back(std::move(volume));
   }
   if (!level.waters.empty())
     log("world: %zu bodies of water%s", level.waters.size(), waterEnabled ? "" : " (off: BEAMPT_WATER=0)");
+  buildShore(*shared, preparer, shoreWaters, shoreTriangles, wetMaxDepth);
   // Static shapes: one mesh per unique shape, an instance per TSStatic.
   std::unordered_map<std::string, std::vector<scene::Transform>> byShape;
   std::vector<std::string> order;
@@ -614,7 +891,9 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
       std::memcpy(hv.position, s.vertices[v].position, sizeof(hv.position));
       std::memcpy(hv.normal, s.vertices[v].normal, sizeof(hv.normal));
       std::memcpy(hv.texcoord, s.vertices[v].uv, sizeof(hv.texcoord));
-      hv.color = 0xFFFFFFFF;
+      // Sheets with coverage in their vertices' alpha; elsewhere white.
+      hv.color = (m.sheet == MeshItem::Sheet::Wet || m.sheet == MeshItem::Sheet::Foam) ? s.vertices[v].color
+                                                                                       : 0xFFFFFFFF;
       out[v] = hv;
     }
     remixapi_MeshInfoSurfaceTriangles tri = {};
@@ -652,6 +931,15 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
   overlayBlend.writeMask = 15;
   overlayBlend.textureAlphaOperation = 1; // select argument 1: constant 1 (no texture, no vertex alpha)
   overlayBlend.textureAlphaArg1Source = 0;
+  // Wet ground: the vertices' alpha alone.
+  remixapi_InstanceInfoBlendEXT wetBlend = overlayBlend;
+  wetBlend.textureAlphaOperation = 1; // select argument 1
+  wetBlend.textureAlphaArg1Source = 2; // vertex
+  // Foam: the texture's alpha times the vertices', times 4.
+  remixapi_InstanceInfoBlendEXT foamBlend = overlayBlend;
+  foamBlend.textureAlphaOperation = 5; // modulate 4x
+  foamBlend.textureAlphaArg1Source = 1; // texture
+  foamBlend.textureAlphaArg2Source = 2; // vertex
   std::vector<remixapi_InstanceInfo> infos(m.instances.size());
   for (size_t i = 0; i < m.instances.size(); ++i) {
     remixapi_InstanceInfo &inst = infos[i];
@@ -660,11 +948,14 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
     inst.mesh = mesh;
     std::memcpy(inst.transform.matrix, m.instances[i].m, sizeof(inst.transform.matrix));
     inst.doubleSided = m.doubleSided;
-    if (m.terrainOverlay) {
+    if (m.sheet == MeshItem::Sheet::TerrainLayer || m.sheet == MeshItem::Sheet::Wet) {
       // Coverage: the material's alone (its modulation's alpha shaped by its
-      // blend mask), blended over what is below.
-      inst.pNext = &overlayBlend;
+      // blend mask) or the vertices', blended over the terrain below (on its
+      // triangles: a decal).
+      inst.pNext = m.sheet == MeshItem::Sheet::Wet ? &wetBlend : &overlayBlend;
       inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC | REMIXAPI_INSTANCE_CATEGORY_BIT_TERRAIN;
+    } else if (m.sheet == MeshItem::Sheet::Foam) {
+      inst.pNext = &foamBlend;
     }
   }
   std::vector<uint64_t> handles(infos.size());

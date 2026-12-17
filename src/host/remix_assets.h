@@ -84,6 +84,11 @@ public:
   // A body of water's material, its mesh coordinates in metres over
   // metresPerUv (out); medium: its look from inside.
   uint64_t water(const scene::Water &water, float &metresPerUv, WaterMedium &medium);
+  // The sheets at a shore (drawn with their vertices' alpha as coverage):
+  // a water's foam (its foamTex, alpha with it), and the dark, glossier
+  // film of wet ground.
+  uint64_t foam(const scene::Water &water);
+  uint64_t wetGround();
   // A terrain's layers (by layer index; see terrainLayers in the .cpp).
   std::vector<TerrainLayer> terrainLayers(const terrain::HeightField &field, const scene::Terrain &placement);
   size_t textureCount() const { return m_textures.size(); }

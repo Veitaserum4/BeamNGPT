@@ -33,6 +33,10 @@ if ($RemixDll) {
   Copy-Item $RemixDll (Join-Path $runtimeTarget 'remix.dll') -Force
   Write-Host "remix.dll replaced by $RemixDll"
 }
+# BeamPT's default OpenRemix settings, installed on a first run (remix_host.cpp).
+$defaults = Join-Path $dist 'openremix-defaults'
+if (Test-Path $defaults) { Remove-Item $defaults -Recurse -Force }
+Copy-Item (Join-Path $root 'config\openremix') $defaults -Recurse -Force
 $mod = Join-Path $UserDir 'mods\unpacked\beampt'
 New-Item -ItemType Directory -Force $mod | Out-Null
 Copy-Item (Join-Path $root 'mod\beampt\*') $mod -Recurse -Force

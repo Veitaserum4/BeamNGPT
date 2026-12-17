@@ -11,6 +11,7 @@
 #include <remix/remix_c.h>
 
 #include <atomic>
+#include <filesystem>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -69,6 +70,31 @@ void rotate(const float q[4], const float v[3], float out[3]) {
   out[2] = v[2] + w * tz + (x * ty - y * tx);
 }
 
+// A first run: BeamPT's OpenRemix settings (openremix-defaults beside the
+// layer: profiles/Default.conf and the state.conf that selects it) become the
+// game's, where the runtime keeps them (<game folder>/openremix, or
+// REMIX_CONFIG_DIR). Never over a configuration the user already has.
+void installDefaultSettings() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path target;
+  if (const char *dir = std::getenv("REMIX_CONFIG_DIR"); dir && *dir)
+    target = fs::u8path(dir);
+  else
+    target = fs::current_path(ec) / "openremix";
+  const fs::path source = fs::path(moduleDir()) / "openremix-defaults";
+  if (ec || !fs::exists(source / "state.conf", ec))
+    return;
+  if (fs::exists(target / "state.conf", ec) || fs::exists(target / "profiles", ec)) {
+    log("host: OpenRemix settings at %s kept", target.u8string().c_str());
+    return;
+  }
+  fs::create_directories(target, ec);
+  fs::copy(source, target, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+  log("host: BeamPT's default OpenRemix settings %s %s", ec ? "could not be installed in" : "installed in",
+      target.u8string().c_str());
+}
+
 bool start() {
   const HWND window = g_window.load();
   if (!window) {
@@ -77,6 +103,7 @@ bool start() {
   }
   world::setInstallDir(installDir());
   vehicles::setInstallDir(installDir());
+  installDefaultSettings();
   const std::wstring dll = moduleDir() + L"\\openremix\\remix.dll";
   // Its dependencies (SDL3, NRD, DLSS...) sit beside it.
   static bool loaded = false;

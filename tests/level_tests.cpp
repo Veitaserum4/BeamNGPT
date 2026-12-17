@@ -6,11 +6,13 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "level/json.h"
 #include "level/materials.h"
 #include "level/scene.h"
 #include "level/shape.h"
+#include "level/shore.h"
 #include "level/terrain.h"
 #include "level/vfs.h"
 
@@ -270,7 +272,62 @@ static void installTests(const char *install) {
   }
 }
 
+
+// shore::slice: a sloping triangle under a flat surface cut at depth levels:
+// the pieces cover the part between the outer levels (their area adds up),
+// each lies between two neighbouring levels, and the windings agree.
+static void shoreTests() {
+  const float tri[3][3] = {{0, 0, 1}, {10, 0, -4}, {0, 10, 1}}; // under z = 0: depths -1, 4, -1
+  const shore::Surface flat = [](float, float, float &z) {
+    z = 0;
+    return true;
+  };
+  auto area = [](const shore::Vertex &a, const shore::Vertex &b, const shore::Vertex &c) {
+    const float ux = b.position[0] - a.position[0], uy = b.position[1] - a.position[1];
+    const float vx = c.position[0] - a.position[0], vy = c.position[1] - a.position[1];
+    return 0.5f * (ux * vy - uy * vx);
+  };
+  std::vector<shore::Vertex> out;
+  shore::slice(tri, nullptr, flat, {-2, 0, 1, 2, 5}, out); // depths -1 .. 4 at the corners
+  CHECK(!out.empty() && out.size() % 3 == 0);
+  float total = 0;
+  bool between = true, wound = true;
+  for (size_t i = 0; i + 2 < out.size(); i += 3) {
+    const float a = area(out[i], out[i + 1], out[i + 2]);
+    total += a;
+    wound = wound && a >= -1e-4f;
+    float lo = 1e30f, hi = -1e30f;
+    for (int k = 0; k < 3; ++k) {
+      lo = std::min(lo, out[i + k].depth);
+      hi = std::max(hi, out[i + k].depth);
+    }
+    bool inOne = false;
+    const float levels[] = {-2, 0, 1, 2, 5};
+    for (int k = 0; k < 4; ++k)
+      inOne = inOne || (lo >= levels[k] - 1e-4f && hi <= levels[k + 1] + 1e-4f);
+    between = between && inOne;
+  }
+  CHECK(std::fabs(total - 50) < 1e-2f);
+  CHECK(between);
+  CHECK(wound);
+  out.clear();
+  shore::slice(tri, nullptr, flat, {0, 2}, out); // depths 0 .. 2 only: part of it
+  total = 0;
+  for (size_t i = 0; i + 2 < out.size(); i += 3)
+    total += area(out[i], out[i + 1], out[i + 2]);
+  CHECK(total > 1 && total < 50);
+  out.clear();
+  const shore::Surface none = [](float, float, float &) { return false; };
+  shore::slice(tri, nullptr, none, {-2, 5}, out);
+  CHECK(out.empty());
+  CHECK(shore::foamAmount(0, 2) == 0 && shore::foamAmount(2, 2) == 0);
+  CHECK(std::fabs(shore::foamAmount(std::sqrt(0.2f) * 2, 2) - 0.8f) < 1e-3f);
+  CHECK(std::fabs(shore::wetAmount(0.5f, 0.5f, 0.3f, 0, 8) - 0.3f) < 1e-5f);
+  CHECK(shore::wetAmount(-0.3f, 0.5f, 0.3f, 0.2f, 8) == 0 && shore::wetAmount(8, 0.5f, 0.3f, 0.2f, 8) == 0);
+}
+
 int main(int argc, char **argv) {
+  shoreTests();
   jsonTests();
   scriptTests();
   if (argc > 1)

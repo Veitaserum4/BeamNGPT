@@ -207,6 +207,30 @@ struct Builder {
     w.waveMagnitude = float(o["overallWaveMagnitude"].asNumber(1));
     w.undulateMaxDist = float(o["undulateMaxDist"].asNumber(50));
     w.specularPower = float(o["specularPower"].asNumber(48));
+    w.foamTex = o["foamTex"].asString("core/art/water/foam.dds");
+    w.foamTex = vfs::FileSystem::resolve(level.dir, w.foamTex);
+    w.foamTexLevel =
+        vfs::FileSystem::resolve(level.dir, "./art/water/" + w.foamTex.substr(w.foamTex.find_last_of('/') + 1));
+    const auto &foam = o["Foam"];
+    float mostOpaque = -1;
+    for (size_t i = 0; foam.isArray() && i < foam.size() && i < 2; ++i) {
+      const auto &layer = foam[i];
+      // Left out: Torque's 1; written as null: none.
+      const auto &opacityField = layer["foamOpacity"];
+      const bool written = std::any_of(layer.object.begin(), layer.object.end(),
+                                       [](const auto &member) { return member.first == "foamOpacity"; });
+      const float opacity = opacityField.isNumber() ? float(opacityField.asNumber()) : written ? 0.0f : 1.0f;
+      float scale[2] = {1, 1};
+      floats(layer["foamTexScale"], scale, 2);
+      if (opacity > mostOpaque) {
+        mostOpaque = opacity;
+        w.foamScale = std::max(0.05f, scale[0]);
+      }
+    }
+    w.foamMaxDepth = float(o["foamMaxDepth"].asNumber(2));
+    w.foamOpacity = float(o["overallFoamOpacity"].asNumber(1));
+    w.wetDepth = float(o["wetDepth"].asNumber(1.5));
+    w.wetDarkening = float(o["wetDarkening"].asNumber(0.2));
     if (w.kind == Water::Kind::River && w.nodes.size() < 2)
       return;
     level.waters.push_back(std::move(w));
