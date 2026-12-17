@@ -108,33 +108,31 @@ void applyWeather(const Weather &w) {
     return;
   const float coverage = w.cover >= 0 ? std::clamp(w.cover * 0.32f, 0.0f, 1.0f) : -1;
   const float rain = std::clamp(w.drops / 4000.0f, 0.0f, 1.0f);
-  const char *preset = "PartlyCloudy";
+  // Up to cloudy skies the weather starts from the user's own sky (the
+  // profile: the menu and rtx.conf), with BeamNG's coverage, heights, wind
+  // and fog over it; BeamNG has no say over what it leaves unset, such as
+  // cirrus on a level without any. Grey and wet skies take NUMOS's presets,
+  // whose layers and cloud types BeamNG has no fields for.
+  const char *preset = "";
   if (rain > 0.5f)
     preset = "Storm";
   else if (rain > 0)
     preset = "Drizzle";
-  else if (coverage < 0)
-    preset = "PartlyCloudy";
-  else if (coverage < 0.08f)
-    preset = "Clear";
-  else if (coverage < 0.3f)
-    preset = "Fair";
-  else if (coverage < 0.55f)
-    preset = "PartlyCloudy";
-  else if (coverage < 0.8f)
-    preset = "Cloudy";
-  else
+  else if (coverage >= 0.8f)
     preset = "Overcast";
+  const bool cirrus = w.cirrus > 0.01f;
   const float rainStep = std::round(rain * 10) / 10;
   char key[48];
-  std::snprintf(key, sizeof(key), "%s %.1f", preset, rainStep);
+  // Cirrus leaving takes a fresh start, which drops the cirrus fields.
+  std::snprintf(key, sizeof(key), "%s %.1f %d", preset, rainStep, int(cirrus));
   const bool first = g_preset.empty();
   const float ease = first ? 0.0f : 8.0f;
   if (g_preset != key) {
     g_setPreset(preset, ease, rain > 0 ? std::max(rainStep, 0.1f) : 0.0f);
     g_preset = key;
     g_fieldsSent = false; // a new preset clears the fields
-    log("sky: weather %s (cloud cover %.2f, rain %.2f)", preset, w.cover, rain);
+    log("sky: weather %s (cloud cover %.2f, rain %.2f, cirrus %.2f)", *preset ? preset : "from the profile", w.cover,
+        rain, w.cirrus);
   }
   // NaN: leave the preset's value.
   const float nan = std::nanf("");
@@ -142,9 +140,9 @@ void applyWeather(const Weather &w) {
   const Field fields[kFields] = {
       {"cloudCoverageMean", coverage >= 0 ? coverage : nan},
       {"cloudBaseHeightMeters", w.altitudeKm > 0 ? std::clamp(w.altitudeKm * 1000, 300.0f, 8000.0f) : nan},
-      {"cloudCirrusEnable", w.cirrus >= 0 ? (w.cirrus > 0.01f ? 1.0f : 0.0f) : nan},
-      {"cloudCirrusCoverageMean", w.cirrus > 0.01f ? std::clamp(w.cirrus, 0.0f, 1.0f) : nan},
-      {"cloudCirrusBaseHeightMeters", w.cirrus > 0.01f && w.cirrusKm > 0 ? std::clamp(w.cirrusKm * 1000, 5000.0f, 15000.0f) : nan},
+      {"cloudCirrusEnable", cirrus ? 1.0f : nan},
+      {"cloudCirrusCoverageMean", cirrus ? std::clamp(w.cirrus, 0.0f, 1.0f) : nan},
+      {"cloudCirrusBaseHeightMeters", cirrus && w.cirrusKm > 0 ? std::clamp(w.cirrusKm * 1000, 5000.0f, 15000.0f) : nan},
       // BeamNG's 0 to 1.5 (off to high) as 0 to 60 m/s.
       {"cloudWindSpeed", w.wind >= 0 ? w.wind * 0.04f : nan},
       // NUMOS's angle runs from +X toward its +Z, which is the world's +Y.
@@ -167,7 +165,7 @@ void applyWeather(const Weather &w) {
         fields[0].value, fields[1].value, fields[3].value, fields[5].value, fields[7].value, fields[8].value);
   g_fieldsSent = true;
   char line[160];
-  std::snprintf(line, sizeof(line), "%s, cover %.2f, fog %.0f m", preset, coverage, fields[7].value);
+  std::snprintf(line, sizeof(line), "%s, cover %.2f, fog %.0f m", *preset ? preset : "profile", coverage, fields[7].value);
   g_weatherLine = line;
 }
 
@@ -224,6 +222,18 @@ void onWeather(const char *line) {
   if (std::sscanf(line + 1, "%f %f %f %f %f %f %f %f %f %f", &w.cover, &w.altitudeKm, &w.cirrus, &w.cirrusKm, &w.wind,
                   &w.windX, &w.windY, &w.fogDensity, &w.fogHeight, &w.drops) != 10)
     return;
+  {
+    // BeamNG's own values, logged when they change.
+    static std::string last;
+    std::string text = line + 1;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+      text.pop_back();
+    if (text != last) {
+      last = text;
+      log("sky: BeamNG weather: cover, altitude km, cirrus, cirrus km, wind, wind x y, fog, fog height, drops:%s",
+          text.c_str());
+    }
+  }
   std::lock_guard<std::mutex> guard(g_lock);
   g_weather = w;
   g_weatherNew = g_heardWeather = true;
