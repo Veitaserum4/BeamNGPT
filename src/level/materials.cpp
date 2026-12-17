@@ -512,4 +512,8 @@ void mergeAlpha(Image &color, const Image &alpha) {
   markAlpha(color);
 }
 
+std::string findTexture(const vfs::FileSystem &fs, const std::string &dir, const std::string &ref) {
+  return resolveTexture(fs, dir, ref);
+}
+
 } // namespace beampt::materials

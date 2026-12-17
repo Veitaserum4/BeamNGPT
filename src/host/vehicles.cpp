@@ -20,6 +20,8 @@
 #include <cstring>
 #include <array>
 #include <map>
+#include <set>
+#include <cwchar>
 #include <mutex>
 #include <unordered_map>
 
@@ -37,6 +39,18 @@ struct Job {
 };
 
 std::string g_installDir;
+
+// Light cookies (spot lights' projected textures), read and decoded on a
+// worker thread like a vehicle's materials; by virtual path.
+struct CookieJob {
+  std::mutex lock;
+  std::deque<assets::TextureData> queue;
+  std::map<std::string, uint64_t> hashes; // path -> texture hash (0: missing)
+};
+std::mutex g_cookieLock;
+std::map<std::string, uint64_t> g_cookies; // created on the render thread: path -> hash (0: missing)
+std::set<std::string> g_cookiesAsked;
+std::vector<std::shared_ptr<CookieJob>> g_cookieJobs;
 
 // One file system for every vehicle (reads are thread safe), mounted once.
 std::shared_ptr<vfs::FileSystem> fileSystem() {
@@ -384,6 +398,14 @@ void drawLights(remixapi_Interface &api, int id, Live &live, const Incoming &in)
   if (!(scale > 0))
     return;
   constexpr float pi = 3.14159265f, candelaPerUnit = 78500, candelaPerBrightness = 5000;
+  static const bool cookies = envFlag("BEAMPT_LIGHT_COOKIES", true);
+  // The cookie structs and their texture names live until the lights are created.
+  std::vector<remixapi_LightInfoCookieEXT> cookieInfos(in.lit.size());
+  std::vector<std::array<wchar_t, 32>> cookieNames(in.lit.size());
+  std::vector<wchar_t *> cookiePaths(in.lit.size());
+  for (size_t i = 0; i < in.lit.size(); ++i)
+    cookiePaths[i] = cookieNames[i].data();
+  size_t cookieCount = 0;
   for (const LitLight &l : in.lit) {
     const LightDef *def = nullptr;
     for (const LightDef &d : in.lightDefs)
@@ -413,6 +435,28 @@ void drawLights(remixapi_Interface &api, int id, Live &live, const Incoming &in)
         sphere.shaping_value.coneAngleDegrees = outer * 0.5f;
         sphere.shaping_value.coneSoftness = std::clamp(1 - def->innerAngle / outer, 0.0f, 1.0f);
         sphere.shaping_value.focusExponent = 0;
+        // The cookie (BeamNG's beam pattern) spans the spot's whole cone,
+        // its top toward the prop's +Z.
+        uint64_t cookie = 0;
+        if (!def->cookie.empty()) {
+          std::lock_guard<std::mutex> cg(g_cookieLock);
+          if (auto it = g_cookies.find(def->cookie); it != g_cookies.end())
+            cookie = it->second;
+        }
+        const float ud = l.up[0] * sphere.shaping_value.direction.x + l.up[1] * sphere.shaping_value.direction.y +
+                         l.up[2] * sphere.shaping_value.direction.z;
+        if (cookie && cookies && std::fabs(ud) < 0.99f) {
+          std::swprintf(cookiePaths[cookieCount], 32, L"0x%llX", static_cast<unsigned long long>(cookie));
+          remixapi_LightInfoCookieEXT &c = cookieInfos[cookieCount];
+          c = {};
+          c.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_COOKIE_EXT;
+          c.texture = cookiePaths[cookieCount];
+          c.up = {l.up[0], l.up[1], l.up[2]};
+          c.fovDegrees = std::min(outer, 179.0f);
+          c.pNext = sphere.pNext;
+          sphere.pNext = &c;
+          ++cookieCount;
+        }
       }
     }
     remixapi_LightInfo info = {};
@@ -638,7 +682,39 @@ void onMaterials(int id, const std::vector<std::pair<uint32_t, uint32_t>> &mater
     ++in.materials;
 }
 
+void prepareCookies(std::shared_ptr<CookieJob> job, std::vector<std::string> paths) {
+  auto fs = fileSystem();
+  auto lib = library("");
+  assets::Preparer preparer(
+      *fs, *lib,
+      [&](assets::TextureData &&t) {
+        std::lock_guard<std::mutex> g(job->lock);
+        job->queue.emplace_back(std::move(t));
+      },
+      [](assets::MaterialData &&) {}, "vehicles");
+  for (const std::string &ref : paths) {
+    const std::string path = materials::findTexture(*fs, "/", ref);
+    const uint64_t hash = path.empty() ? 0 : preparer.texture(path, true);
+    if (!hash)
+      log("vehicles: light cookie %s not found", ref.c_str());
+    std::lock_guard<std::mutex> g(job->lock);
+    job->hashes[ref] = hash;
+  }
+}
+
 void onLightDefs(int id, std::vector<LightDef> lights) {
+  {
+    std::vector<std::string> wanted;
+    std::lock_guard<std::mutex> g(g_cookieLock);
+    for (const LightDef &l : lights)
+      if (l.spot && !l.cookie.empty() && g_cookiesAsked.insert(l.cookie).second)
+        wanted.push_back(l.cookie);
+    if (!wanted.empty()) {
+      auto job = std::make_shared<CookieJob>();
+      g_cookieJobs.push_back(job);
+      std::thread(prepareCookies, job, std::move(wanted)).detach();
+    }
+  }
   std::lock_guard<std::mutex> g(g_lock);
   Incoming &in = g_incoming[id];
   in.lightDefs = std::move(lights);
@@ -722,6 +798,23 @@ void update(remixapi_Interface &api) {
       destroy(api, it->second);
       it = g_live.erase(it);
     } else {
+      ++it;
+    }
+  }
+  // Light cookies: textures created, then the paths usable.
+  {
+    std::lock_guard<std::mutex> cg(g_cookieLock);
+    for (auto it = g_cookieJobs.begin(); it != g_cookieJobs.end();) {
+      CookieJob &job = **it;
+      std::lock_guard<std::mutex> jg(job.lock);
+      while (!job.queue.empty()) {
+        g_cache.createTexture(api, job.queue.front());
+        job.queue.pop_front();
+      }
+      for (auto &[path, hash] : job.hashes)
+        g_cookies[path] = hash;
+      job.hashes.clear();
+      // (A job is done once every path it was asked has an answer.)
       ++it;
     }
   }

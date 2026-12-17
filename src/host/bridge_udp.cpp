@@ -114,7 +114,7 @@ void handle(char *buf) {
       vehicles::onMaterials(id, materials);
       break;
     }
-    case 'J': { // J id count (pid spot r g b brightness range inner outer radius)...: light props
+    case 'J': { // J id count (pid spot r g b brightness range inner outer radius cookie)...: light props
       std::istringstream ss(buf + 1);
       int id = 0;
       size_t count = 0;
@@ -123,14 +123,16 @@ void handle(char *buf) {
       vehicles::LightDef l;
       int spot = 0;
       while (lights.size() < count && ss >> l.pid >> spot >> l.color[0] >> l.color[1] >> l.color[2] >> l.brightness >>
-                                          l.range >> l.innerAngle >> l.outerAngle >> l.sourceRadius) {
+                                          l.range >> l.innerAngle >> l.outerAngle >> l.sourceRadius >> l.cookie) {
         l.spot = spot != 0;
+        if (l.cookie == "-")
+          l.cookie.clear();
         lights.push_back(l);
       }
       vehicles::onLightDefs(id, std::move(lights));
       break;
     }
-    case 'O': { // O id count (pid x y z dx dy dz brightness)...: lit lights, every frame
+    case 'O': { // O id count (pid x y z dx dy dz ux uy uz brightness)...: lit lights, every frame
       std::istringstream ss(buf + 1);
       int id = 0;
       size_t count = 0;
@@ -138,7 +140,7 @@ void handle(char *buf) {
       std::vector<vehicles::LitLight> lit;
       vehicles::LitLight l;
       while (lit.size() < count && ss >> l.pid >> l.position[0] >> l.position[1] >> l.position[2] >> l.direction[0] >>
-                                       l.direction[1] >> l.direction[2] >> l.scale)
+                                       l.direction[1] >> l.direction[2] >> l.up[0] >> l.up[1] >> l.up[2] >> l.scale)
         lit.push_back(l);
       vehicles::onLitLights(id, std::move(lit));
       break;

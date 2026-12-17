@@ -75,6 +75,11 @@ struct Image {
 
 // Decodes a DDS / PNG / JPG / TGA file. srgb: colour data (base colour,
 // emissive) rather than linear data. False on unsupported content.
+// A texture reference as a virtual path that exists (as written, relative to
+// dir, or with the extension BeamNG substitutes: "x.color.png" may be
+// "x.color.dds"); empty when there is none.
+std::string findTexture(const vfs::FileSystem &fs, const std::string &dir, const std::string &ref);
+
 bool decode(const std::vector<uint8_t> &bytes, const std::string &path, bool srgb, Image &out,
             std::string *error = nullptr);
 // Converts any image to RGBA8 (largest mip only), for channel merges.

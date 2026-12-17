@@ -1,0 +1,85 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # releases on tags
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      CC: clang-cl
+      CXX: clang-cl
+    steps:
+      - uses: actions/checkout@v4
+
+      # OpenRemix's public headers and the SDL3 headers its panel input uses
+      # (not vendored here); only those folders are checked out.
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenRenderCollective/OpenRemix
+          path: _deps/openremix
+          sparse-checkout: |
+            public/include
+            subprojects/SDL3-3.4.14/include
+
+      # vulkan/vk_layer.h for the layer.
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: v1.4.309
+          path: _deps/vulkan-headers
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install meson and ninja
+        run: python -m pip install meson ninja
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        run: >
+          meson setup _work/build --backend=ninja
+          "-Dopenremix_include=${{ github.workspace }}/_deps/openremix/public/include"
+          "-Dvulkan_include=${{ github.workspace }}/_deps/vulkan-headers/include"
+
+      - name: Build
+        run: meson compile -C _work/build
+
+      # The level tests read an installed BeamNG.drive, so CI only builds them.
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = '_work/package/BeamPT'
+          New-Item -ItemType Directory -Force $out, "$out/tools", "$out/mod" | Out-Null
+          Copy-Item _work/build/VkLayer_beampt.dll, VkLayer_beampt.json, README.md $out
+          Copy-Item _work/build/VkLayer_beampt.pdb $out -ErrorAction SilentlyContinue
+          Copy-Item _work/build/beampt_dump.exe, _work/build/level_tests.exe "$out/tools"
+          Copy-Item config/openremix "$out/openremix-defaults" -Recurse
+          Copy-Item mod/beampt "$out/mod/beampt" -Recurse
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeamPT-${{ github.sha }}
+          path: _work/package/BeamPT
+
+      - name: Zip for the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path _work/package/BeamPT -DestinationPath "_work/package/BeamPT-${{ github.ref_name }}.zip"
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: _work/package/BeamPT-${{ github.ref_name }}.zip
+          generate_release_notes: true

@@ -131,9 +131,11 @@ local function sendTopology(id, st, mesh, veh)
       if p == nil then break end
       if p.pid and (p.mesh == 'SPOTLIGHT' or p.mesh == 'POINTLIGHT') then
         local r, g, b = colour(p.lightColor)
-        lights[#lights + 1] = format('%d %d %.4f %.4f %.4f %.4f %.3f %.2f %.2f %.4f', p.pid,
+        -- the cookie: a texture path (jbeam's variables already resolved), '-' for none
+        local cookie = type(p.cookieName) == 'string' and p.cookieName:gsub('%s', '') or ''
+        lights[#lights + 1] = format('%d %d %.4f %.4f %.4f %.4f %.3f %.2f %.2f %.4f %s', p.pid,
           p.mesh == 'SPOTLIGHT' and 1 or 0, r, g, b, p.lightBrightness or 1, p.lightRange or 10,
-          p.lightInnerAngle or 40, p.lightOuterAngle or 45, p.lightSourceRadius or -1)
+          p.lightInnerAngle or 40, p.lightOuterAngle or 45, p.lightSourceRadius or -1, cookie ~= '' and cookie or '-')
         st.lightProps[p.pid] = true
       end
     end
@@ -217,9 +219,9 @@ end
 M.vehicleLights = vehicleLights
 
 -- The lit lights where the engine has them this frame: 'O id count' then
--- pid x y z dx dy dz brightness for each (world space; spot lights shine
--- along the prop's +Y).
-local unitY = vec3(0, 1, 0)
+-- pid x y z dx dy dz ux uy uz brightness for each (world space; spot lights
+-- shine along the prop's +Y, their cookie's top toward its +Z).
+local unitY, unitZ = vec3(0, 1, 0), vec3(0, 0, 1)
 local function litLights(id, st, veh)
   if not st.lightProps then return end
   local entries = {}
@@ -230,8 +232,10 @@ local function litLights(id, st, veh)
       if prop then
         local m = prop:getLiveTransformWorld()
         local o = vec3(m:getColumn(3)) + p
-        local d = quat(m:toQuatF()) * unitY
-        entries[#entries + 1] = format('%d %.4f %.4f %.4f %.5f %.5f %.5f %.3f', l[1], o.x, o.y, o.z, d.x, d.y, d.z, l[2])
+        local q = quat(m:toQuatF())
+        local d, u = q * unitY, q * unitZ
+        entries[#entries + 1] = format('%d %.4f %.4f %.4f %.5f %.5f %.5f %.5f %.5f %.5f %.3f', l[1], o.x, o.y, o.z,
+          d.x, d.y, d.z, u.x, u.y, u.z, l[2])
       end
     end
   end

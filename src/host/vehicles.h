@@ -27,13 +27,14 @@ struct LightDef {
   bool spot = false;
   float color[3] = {1, 1, 1};
   float brightness = 1, range = 10, innerAngle = 40, outerAngle = 45, sourceRadius = -1;
+  std::string cookie; // a spot light's projected texture (virtual path; empty: none)
 };
 
 // A lit light this frame: world position, the direction it shines (spot
 // lights), its brightness as a fraction of the jbeam one.
 struct LitLight {
   int pid = 0;
-  float position[3] = {}, direction[3] = {0, 1, 0};
+  float position[3] = {}, direction[3] = {0, 1, 0}, up[3] = {0, 0, 1};
   float scale = 1;
 };
 
