@@ -52,6 +52,22 @@ struct MeshItem {
   //   Foam: shore foam over the water; the texture's alpha times 4 x the
   //     vertices' (BeamNG's opacities reach past 1).
   enum class Sheet { None, TerrainLayer, Wet, Foam } sheet = Sheet::None;
+  // A detail level of a LOD group (LodGroupItem; 0: none): instance i is
+  // placement i's mesh at level lodLevel.
+  uint32_t lodGroup = 0, lodLevel = 0;
+};
+// Placements that draw one of several detail levels (BeamNG's LODs): level k
+// beyond thresholds[k - 1] metres (thresholds rising; less `slack`, the
+// distance from the centre to the placement's near side).
+struct LodPlacement {
+  float centre[3] = {};
+  float slack = 0;
+  std::vector<float> thresholds;
+};
+struct LodGroupItem {
+  uint32_t id = 0, levels = 1;
+  std::vector<bool> empty; // per level: nothing drawn there
+  std::vector<LodPlacement> placements;
 };
 struct SunItem {
   float direction[3], radiance[3];
@@ -64,7 +80,7 @@ struct OceanItem {
   scene::Water::Wave waves[3];
   float waveMagnitude = 1, undulateMaxDist = 50;
 };
-using Item = std::variant<TextureItem, MaterialItem, MeshItem, SunItem, OceanItem>;
+using Item = std::variant<TextureItem, MaterialItem, MeshItem, SunItem, OceanItem, LodGroupItem>;
 
 // Where a body of water is, for the camera inside it.
 struct WaterVolume {
@@ -153,11 +169,26 @@ struct Live {
     std::chrono::steady_clock::time_point start;
   };
   std::unique_ptr<Ocean> ocean;
+  // LOD groups (LodGroupItem): each placement's instance per level, and the
+  // level shown.
+  struct LodLive {
+    LodPlacement placement;
+    uint32_t current = 0;
+    std::vector<uint64_t> handles; // per level (0: not created)
+  };
+  struct LodGroupLive {
+    uint32_t levels = 1;
+    std::vector<bool> empty;
+    std::vector<LodLive> placements;
+  };
+  std::unordered_map<uint32_t, LodGroupLive> lodGroups;
+  uint32_t lodFrame = 0;
+  uint64_t lodSwitches = 0;
 };
 Live g_live;
 // Counts for status(), which runs on other threads.
 std::atomic<size_t> g_liveTextures{0}, g_liveMaterials{0}, g_liveMeshes{0}, g_liveInstances{0};
-std::atomic<uint64_t> g_liveTriangles{0};
+std::atomic<uint64_t> g_liveTriangles{0}, g_liveLodSwitches{0};
 
 // The camera's position (setViewer), for the ocean's waves.
 std::mutex g_viewerLock;
@@ -399,6 +430,60 @@ void buildShore(Shared &shared, assets::Preparer &preparer, const std::vector<Sh
   }
   log("world: shore sheets from %zu terrain triangles in %.0f ms", triangles.size(),
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+}
+
+
+// BeamNG's detail selection (Torque's): a shape draws the first of its
+// levels whose size is at most its size on screen, in pixels: here its
+// bounding diameter on a 1080-line screen at a 65 degree field of view, times
+// BEAMPT_LOD_SCALE (BEAMPT_LOD=0: always the highest detail).
+float lodPixelsPerMetre() {
+  static const float k = [] {
+    char v[16];
+    const float scale = GetEnvironmentVariableA("BEAMPT_LOD_SCALE", v, sizeof(v)) ? float(std::atof(v)) : 1.0f;
+    return 1080.0f / (2 * std::tan(32.5f * 3.14159265f / 180)) * std::max(scale, 0.01f);
+  }();
+  return k;
+}
+bool lodEnabled() {
+  static const bool on = [] {
+    char v[8];
+    return !(GetEnvironmentVariableA("BEAMPT_LOD", v, sizeof(v)) && v[0] == '0');
+  }();
+  return on;
+}
+// A shape's level boundaries for a placement of this diameter (metres):
+// beyond thresholds[k - 1] it is smaller on screen than level k - 1's size.
+std::vector<float> shapeThresholds(const shape::Shape &shape, float diameter) {
+  std::vector<float> out;
+  int size = shape.detailSize;
+  for (const auto &level : shape.lower) {
+    out.push_back(diameter * lodPixelsPerMetre() / float(std::max(size, 1)));
+    size = level.size;
+  }
+  return out;
+}
+uint32_t levelAt(const std::vector<float> &thresholds, float distance) {
+  uint32_t level = 0;
+  while (level < thresholds.size() && distance > thresholds[level])
+    ++level;
+  return level;
+}
+// A placement's centre and bounding diameter (the shape's bounds through the
+// instance's transform).
+void placementOf(const shape::Shape &shape, const scene::Transform &t, float centre[3], float &diameter) {
+  const auto &b = shape.bounds;
+  float local[3], size2 = 0;
+  for (int i = 0; i < 3; ++i) {
+    local[i] = b.valid() ? (b.min[i] + b.max[i]) * 0.5f : 0;
+    const float extent = b.valid() ? b.max[i] - b.min[i] : 0;
+    size2 += extent * extent;
+  }
+  t.apply(local, centre);
+  float scale = 0;
+  for (int c = 0; c < 3; ++c)
+    scale = std::max(scale, std::sqrt(t.m[0][c] * t.m[0][c] + t.m[1][c] * t.m[1][c] + t.m[2][c] * t.m[2][c]));
+  diameter = std::sqrt(size2) * scale;
 }
 
 void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t generation) {
@@ -759,6 +844,7 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
   }
   size_t loaded = 0, failed = 0;
   uint64_t triangles = 0;
+  std::unordered_map<std::string, uint64_t> cutTriangles;
   // Small shapes (BEAMPT_BAKE_TRIANGLES or fewer triangles; 0: none) are
   // baked into one mesh per 128 m cell, a surface per material: gridmap_v2
   // places thousands of 4 m cubes, each instance of which would be a
@@ -769,59 +855,103 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
     return GetEnvironmentVariableA("BEAMPT_BAKE_TRIANGLES", v, sizeof(v)) ? uint32_t(std::atoi(v)) : 1000u;
   }();
   constexpr float bakeCell = 128;
+  // Baked cells in three bands of distance (LOD): near, from 100 m and from
+  // 300 m (to the cell's near side); in each, every shape at its level for
+  // the band's nearest distance.
+  static const float bandFrom[3] = {0, 100, 300};
   struct Cell {
     std::vector<uint64_t> materials; // in first-use order
     std::unordered_map<uint64_t, mesh::Surface> surfaces;
   };
-  std::map<std::pair<int32_t, int32_t>, Cell> cells;
+  struct BandedCell {
+    Cell bands[3];
+    bool varies = false; // a band differs from the nearest
+    double z = 0;
+    size_t count = 0;
+  };
+  std::map<std::pair<int32_t, int32_t>, BandedCell> cells;
   size_t bakedInstances = 0;
-  auto bake = [&](const shape::Shape &shape, const std::vector<uint64_t> &hashes,
-                  const std::vector<scene::Transform> &instances) {
-    for (const auto &t : instances) {
-      const auto key = std::make_pair(int32_t(std::floor(t.m[0][3] / bakeCell)), int32_t(std::floor(t.m[1][3] / bakeCell)));
-      Cell &cell = cells[key];
-      // Normals by the inverse transpose of the linear part; a mirroring
-      // transform reverses the winding, which is restored.
-      const float(*m)[4] = t.m;
-      float cof[3][3];
-      for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 3; ++c) {
-          const int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
-          cof[r][c] = m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1];
-        }
-      const float det = m[0][0] * cof[0][0] + m[0][1] * cof[0][1] + m[0][2] * cof[0][2];
-      ++bakedInstances;
-      for (size_t i = 0; i < shape.surfaces.size(); ++i) {
-        const auto &src = shape.surfaces[i];
-        auto [found, added] = cell.surfaces.try_emplace(hashes[i]);
-        if (added)
-          cell.materials.push_back(hashes[i]);
-        mesh::Surface &dst = found->second;
-        if (added)
-          dst.material = src.material;
-        const uint32_t base = uint32_t(dst.vertices.size());
-        for (const auto &v : src.vertices) {
-          mesh::Vertex w = v;
-          t.apply(v.position, w.position);
-          // cof is the inverse transpose times det: its sign keeps normals outward.
-          float n[3];
-          for (int r = 0; r < 3; ++r)
-            n[r] = (cof[r][0] * v.normal[0] + cof[r][1] * v.normal[1] + cof[r][2] * v.normal[2]) * (det < 0 ? -1.f : 1.f);
-          const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-          for (int r = 0; r < 3; ++r)
-            w.normal[r] = len > 0 ? n[r] / len : v.normal[r];
-          dst.vertices.push_back(w);
-        }
-        for (size_t k = 0; k + 2 < src.indices.size(); k += 3) {
-          const uint32_t a = base + src.indices[k], b = base + src.indices[k + 1], c = base + src.indices[k + 2];
-          if (det < 0)
-            dst.indices.insert(dst.indices.end(), {a, c, b});
-          else
-            dst.indices.insert(dst.indices.end(), {a, b, c});
-        }
+  auto bakeInto = [&](Cell &cell, const std::vector<mesh::Surface> &surfaces, const std::vector<uint64_t> &hashes,
+                      const scene::Transform &t) {
+    // Normals by the inverse transpose of the linear part; a mirroring
+    // transform reverses the winding, which is restored.
+    const float(*m)[4] = t.m;
+    float cof[3][3];
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) {
+        const int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+        cof[r][c] = m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1];
+      }
+    const float det = m[0][0] * cof[0][0] + m[0][1] * cof[0][1] + m[0][2] * cof[0][2];
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+      const auto &src = surfaces[i];
+      auto [found, added] = cell.surfaces.try_emplace(hashes[i]);
+      if (added)
+        cell.materials.push_back(hashes[i]);
+      mesh::Surface &dst = found->second;
+      if (added)
+        dst.material = src.material;
+      const uint32_t base = uint32_t(dst.vertices.size());
+      for (const auto &v : src.vertices) {
+        mesh::Vertex w = v;
+        t.apply(v.position, w.position);
+        // cof is the inverse transpose times det: its sign keeps normals outward.
+        float n[3];
+        for (int r = 0; r < 3; ++r)
+          n[r] = (cof[r][0] * v.normal[0] + cof[r][1] * v.normal[1] + cof[r][2] * v.normal[2]) * (det < 0 ? -1.f : 1.f);
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        for (int r = 0; r < 3; ++r)
+          w.normal[r] = len > 0 ? n[r] / len : v.normal[r];
+        dst.vertices.push_back(w);
+      }
+      for (size_t k = 0; k + 2 < src.indices.size(); k += 3) {
+        const uint32_t a = base + src.indices[k], b = base + src.indices[k + 1], c = base + src.indices[k + 2];
+        if (det < 0)
+          dst.indices.insert(dst.indices.end(), {a, c, b});
+        else
+          dst.indices.insert(dst.indices.end(), {a, b, c});
       }
     }
   };
+  // A shape's surfaces and material hashes at each of its levels.
+  struct Levels {
+    std::vector<const std::vector<mesh::Surface> *> surfaces;
+    std::vector<std::vector<uint64_t>> hashes;
+  };
+  auto levelsOf = [&](const shape::Shape &shape, const std::vector<uint64_t> &topHashes) {
+    Levels l;
+    l.surfaces.push_back(&shape.surfaces);
+    l.hashes.push_back(topHashes);
+    for (const auto &level : shape.lower) {
+      l.surfaces.push_back(&level.surfaces);
+      std::vector<uint64_t> hashes;
+      for (const auto &surf : level.surfaces)
+        hashes.push_back(material(surf.material, false));
+      l.hashes.push_back(std::move(hashes));
+    }
+    return l;
+  };
+  auto bake = [&](const shape::Shape &shape, const std::vector<uint64_t> &hashes,
+                  const std::vector<scene::Transform> &instances) {
+    const Levels levels = levelsOf(shape, hashes);
+    for (const auto &t : instances) {
+      const auto key = std::make_pair(int32_t(std::floor(t.m[0][3] / bakeCell)), int32_t(std::floor(t.m[1][3] / bakeCell)));
+      BandedCell &cell = cells[key];
+      ++bakedInstances;
+      cell.z += t.m[2][3];
+      ++cell.count;
+      float centre[3], diameter;
+      placementOf(shape, t, centre, diameter);
+      const auto thresholds = lodEnabled() ? shapeThresholds(shape, diameter) : std::vector<float>{};
+      for (int band = 0; band < 3; ++band) {
+        const uint32_t level = levelAt(thresholds, bandFrom[band]);
+        cell.varies = cell.varies || level != 0;
+        bakeInto(cell.bands[band], *levels.surfaces[level], levels.hashes[level], t);
+      }
+    }
+  };
+  uint32_t nextLodGroup = 1;
+  size_t lodShapes = 0, lodPlacements = 0;
   for (const auto &path : order) {
     if (cancelled(generation))
       return;
@@ -835,34 +965,120 @@ void loadWorker(std::shared_ptr<Shared> shared, std::string levelDir, uint64_t g
       continue;
     MeshItem item;
     item.hash = fnv(path);
-    for (auto &surf : shape.surfaces)
+    for (auto &surf : shape.surfaces) {
       item.materialHashes.push_back(material(surf.material, false));
+      // (Diagnostics: the triangles drawn blended or alpha tested.)
+      if (const materials::Material *m = library.find(surf.material); m && (m->translucent || m->alphaTest))
+        cutTriangles[(m->translucent ? "blended " : "cut ") + surf.material] +=
+            uint64_t(surf.indices.size() / 3) * byShape[path].size();
+    }
     triangles += uint64_t(shape.triangles) * byShape[path].size();
     if (shape.triangles <= bakeLimit) {
       bake(shape, item.materialHashes, byShape[path]);
-    } else {
+    } else if (!lodEnabled() || shape.lower.empty()) {
       item.surfaces = std::move(shape.surfaces);
       item.instances = std::move(byShape[path]);
       push(*shared, std::move(item));
+    } else {
+      // An instance per level, the level its size on screen calls for shown.
+      const Levels levels = levelsOf(shape, item.materialHashes);
+      LodGroupItem group;
+      group.id = nextLodGroup++;
+      group.levels = uint32_t(levels.surfaces.size());
+      for (const auto *surfaces : levels.surfaces)
+        group.empty.push_back(surfaces->empty());
+      for (const auto &t : byShape[path]) {
+        LodPlacement placement;
+        float diameter;
+        placementOf(shape, t, placement.centre, diameter);
+        placement.thresholds = shapeThresholds(shape, diameter);
+        group.placements.push_back(std::move(placement));
+      }
+      ++lodShapes;
+      lodPlacements += group.placements.size();
+      const uint32_t id = group.id;
+      push(*shared, std::move(group));
+      for (uint32_t level = 0; level < levels.surfaces.size(); ++level) {
+        if (levels.surfaces[level]->empty())
+          continue;
+        MeshItem lod;
+        lod.hash = fnv(path + "#L" + std::to_string(level));
+        lod.surfaces = *levels.surfaces[level];
+        lod.materialHashes = levels.hashes[level];
+        lod.instances = byShape[path];
+        lod.lodGroup = id;
+        lod.lodLevel = level;
+        push(*shared, std::move(lod));
+      }
     }
     if (++loaded % 100 == 0)
       setStatus(*shared, "level " + level.name + ": " + std::to_string(loaded) + "/" + std::to_string(order.size()) +
                              " shapes read");
   }
-  size_t bakedSurfaces = 0;
+  {
+    std::vector<std::pair<uint64_t, std::string>> sorted;
+    for (const auto &[name, count] : cutTriangles)
+      sorted.push_back({count, name});
+    std::sort(sorted.rbegin(), sorted.rend());
+    for (size_t i = 0; i < sorted.size() && i < 10; ++i)
+      log("world: %llu triangles %s", static_cast<unsigned long long>(sorted[i].first), sorted[i].second.c_str());
+  }
+  size_t bakedSurfaces = 0, bandedCells = 0;
+  uint64_t bandTriangles[3] = {};
   for (auto &[key, cell] : cells) {
     if (cancelled(generation))
       return;
-    MeshItem item;
-    item.hash = fnv(levelDir + "#cell" + std::to_string(key.first) + "," + std::to_string(key.second));
-    for (uint64_t hash : cell.materials) {
-      item.materialHashes.push_back(hash);
-      item.surfaces.push_back(std::move(cell.surfaces[hash]));
+    const std::string name = levelDir + "#cell" + std::to_string(key.first) + "," + std::to_string(key.second);
+    auto meshOf = [&](Cell &band, const std::string &hashName) {
+      MeshItem item;
+      item.hash = fnv(hashName);
+      for (uint64_t hash : band.materials) {
+        item.materialHashes.push_back(hash);
+        item.surfaces.push_back(std::move(band.surfaces[hash]));
+      }
+      item.instances.push_back(scene::Transform{});
+      return item;
+    };
+    for (int band = 0; band < 3; ++band)
+      for (const auto &[hash, surface] : cell.bands[band].surfaces)
+        bandTriangles[band] += surface.indices.size() / 3;
+    if (!cell.varies) {
+      MeshItem item = meshOf(cell.bands[0], name);
+      bakedSurfaces += item.surfaces.size();
+      push(*shared, std::move(item));
+      continue;
     }
-    bakedSurfaces += item.surfaces.size();
-    item.instances.push_back(scene::Transform{});
-    push(*shared, std::move(item));
+    // Three bands, by the distance to the cell's near side.
+    ++bandedCells;
+    LodGroupItem group;
+    group.id = nextLodGroup++;
+    group.levels = 3;
+    LodPlacement placement;
+    placement.centre[0] = (key.first + 0.5f) * bakeCell;
+    placement.centre[1] = (key.second + 0.5f) * bakeCell;
+    placement.centre[2] = float(cell.z / std::max<size_t>(cell.count, 1));
+    placement.slack = bakeCell * 0.7072f;
+    placement.thresholds = {bandFrom[1], bandFrom[2]};
+    group.placements.push_back(placement);
+    for (int band = 0; band < 3; ++band)
+      group.empty.push_back(cell.bands[band].surfaces.empty());
+    const uint32_t id = group.id;
+    push(*shared, std::move(group));
+    for (int band = 0; band < 3; ++band) {
+      if (cell.bands[band].surfaces.empty())
+        continue;
+      MeshItem item = meshOf(cell.bands[band], name + "#B" + std::to_string(band));
+      bakedSurfaces += item.surfaces.size();
+      item.lodGroup = id;
+      item.lodLevel = uint32_t(band);
+      push(*shared, std::move(item));
+    }
   }
+  log("world: LOD: %zu shapes with levels (%zu placements), %zu of %zu cells banded; baked triangles near %llu, "
+      "from %.0f m %llu, from %.0f m %llu%s",
+      lodShapes, lodPlacements, bandedCells, cells.size(), static_cast<unsigned long long>(bandTriangles[0]), bandFrom[1],
+      static_cast<unsigned long long>(bandTriangles[1]), bandFrom[2], static_cast<unsigned long long>(bandTriangles[2]),
+      lodEnabled() ? "" : " (off: BEAMPT_LOD=0)");
   if (bakedInstances)
     log("world: %zu instances of shapes up to %u triangles baked into %zu cells of %.0f m (%zu surfaces)",
         bakedInstances, bakeLimit, cells.size(), bakeCell, bakedSurfaces);
@@ -959,10 +1175,35 @@ void createMesh(remixapi_Interface &api, MeshItem &m) {
     }
   }
   std::vector<uint64_t> handles(infos.size());
-  if (add(infos.data(), uint32_t(infos.size()), handles.data()) == REMIXAPI_ERROR_CODE_SUCCESS)
+  if (add(infos.data(), uint32_t(infos.size()), handles.data()) == REMIXAPI_ERROR_CODE_SUCCESS) {
     g_live.instances.insert(g_live.instances.end(), handles.begin(), handles.end());
-  else
+    // A detail level: its placements' instances, hidden where another level
+    // is shown.
+    if (m.lodGroup) {
+      const auto group = g_live.lodGroups.find(m.lodGroup);
+      if (group != g_live.lodGroups.end()) {
+        std::vector<remixapi_SceneInstanceChangeEXT> hide;
+        for (size_t i = 0; i < handles.size() && i < group->second.placements.size(); ++i) {
+          auto &placement = group->second.placements[i];
+          if (m.lodLevel < placement.handles.size())
+            placement.handles[m.lodLevel] = handles[i];
+          if (placement.current != m.lodLevel) {
+            remixapi_SceneInstanceChangeEXT change = {};
+            change.instance = handles[i];
+            change.fields = REMIXAPI_SCENE_INSTANCE_VISIBLE_EXT;
+            change.visible = 0;
+            hide.push_back(change);
+          }
+        }
+        static const auto changeInstances =
+            sceneFunction<PFN_remixapi_ChangeSceneInstancesEXT>("remixapi_ChangeSceneInstancesEXT");
+        if (changeInstances && !hide.empty())
+          changeInstances(hide.data(), uint32_t(hide.size()));
+      }
+    }
+  } else {
     log("world: AddSceneInstancesEXT refused %zu instances", infos.size());
+  }
 }
 
 void createSun(remixapi_Interface &api, const SunItem &s) {
@@ -1217,6 +1458,77 @@ void requestLoad(const std::string &levelDir) {
   std::thread(loadWorker, shared, levelDir, generation).detach();
 }
 
+
+void viewer(float eye[3]) {
+  std::lock_guard<std::mutex> guard(g_viewerLock);
+  std::memcpy(eye, g_viewer, sizeof(g_viewer));
+}
+
+float lodDistance(const LodPlacement &p, const float eye[3]) {
+  const float dx = eye[0] - p.centre[0], dy = eye[1] - p.centre[1], dz = eye[2] - p.centre[2];
+  return std::max(0.0f, std::sqrt(dx * dx + dy * dy + dz * dz) - p.slack);
+}
+
+void createLodGroup(LodGroupItem &item) {
+  float eye[3];
+  viewer(eye);
+  auto &group = g_live.lodGroups[item.id];
+  group.levels = item.levels;
+  group.empty = std::move(item.empty);
+  group.placements.reserve(item.placements.size());
+  for (auto &p : item.placements) {
+    Live::LodLive live;
+    live.current = levelAt(p.thresholds, lodDistance(p, eye));
+    live.placement = std::move(p);
+    live.handles.assign(group.levels, 0);
+    group.placements.push_back(std::move(live));
+  }
+}
+
+// Every 4th frame: each placement's level for the camera's distance, 5% past
+// a boundary before it changes back (no flicker at a boundary).
+void updateLods() {
+  if (g_live.lodGroups.empty() || g_live.lodFrame++ % 4 != 0)
+    return;
+  static const auto changeInstances =
+      sceneFunction<PFN_remixapi_ChangeSceneInstancesEXT>("remixapi_ChangeSceneInstancesEXT");
+  if (!changeInstances)
+    return;
+  float eye[3];
+  viewer(eye);
+  std::vector<remixapi_SceneInstanceChangeEXT> changes;
+  auto visibility = [&](uint64_t handle, bool visible) {
+    if (!handle)
+      return;
+    remixapi_SceneInstanceChangeEXT change = {};
+    change.instance = handle;
+    change.fields = REMIXAPI_SCENE_INSTANCE_VISIBLE_EXT;
+    change.visible = visible;
+    changes.push_back(change);
+  };
+  for (auto &[id, group] : g_live.lodGroups)
+    for (auto &p : group.placements) {
+      const float d = lodDistance(p.placement, eye);
+      const auto &t = p.placement.thresholds;
+      uint32_t level = p.current;
+      while (level < t.size() && d > t[level] * 1.05f)
+        ++level;
+      while (level > 0 && d < t[level - 1] * 0.95f)
+        --level;
+      if (level == p.current || level >= group.levels)
+        continue;
+      // Not created yet (still loading): the shown level stays.
+      if (!group.empty[level] && !p.handles[level])
+        continue;
+      visibility(p.handles[p.current], false);
+      visibility(p.handles[level], true);
+      p.current = level;
+      ++g_live.lodSwitches;
+    }
+  if (!changes.empty())
+    changeInstances(changes.data(), uint32_t(changes.size()));
+}
+
 void update(remixapi_Interface &api, double budgetMs) {
   std::shared_ptr<Shared> current;
   {
@@ -1263,6 +1575,8 @@ void update(remixapi_Interface &api, double budgetMs) {
       createMesh(api, *mesh);
     else if (auto *sun = std::get_if<SunItem>(&item))
       createSun(api, *sun);
+    else if (auto *group = std::get_if<LodGroupItem>(&item))
+      createLodGroup(*group);
     else if (auto *ocean = std::get_if<OceanItem>(&item)) {
       if (!g_live.fallback)
         g_live.fallback = g_live.cache.createMaterial(api, 0xBEA3F00Dull, nullptr);
@@ -1272,6 +1586,7 @@ void update(remixapi_Interface &api, double budgetMs) {
       break;
   }
   updateOcean(api);
+  updateLods();
   // Lights are drawn every frame; the NUMOS sky, while it renders, lights the
   // scene with its own sun or moon.
   if (g_live.sunLight && !sky::rendering())
@@ -1281,6 +1596,7 @@ void update(remixapi_Interface &api, double budgetMs) {
   g_liveMeshes = g_live.meshes.size();
   g_liveInstances = g_live.instances.size();
   g_liveTriangles = g_live.triangles;
+  g_liveLodSwitches = g_live.lodSwitches;
 }
 
 void releaseAll(remixapi_Interface &api) {
@@ -1377,10 +1693,12 @@ std::string status() {
     s = current->status;
     queued = current->queue.size();
   }
-  char tail[160];
-  std::snprintf(tail, sizeof(tail), " | live: %zu textures, %zu materials, %zu meshes, %zu instances, %llu tris; %zu queued",
+  char tail[200];
+  std::snprintf(tail, sizeof(tail),
+                " | live: %zu textures, %zu materials, %zu meshes, %zu instances, %llu tris; %zu queued; %llu LOD switches",
                 g_liveTextures.load(), g_liveMaterials.load(), g_liveMeshes.load(), g_liveInstances.load(),
-                static_cast<unsigned long long>(g_liveTriangles.load()), queued);
+                static_cast<unsigned long long>(g_liveTriangles.load()), queued,
+                static_cast<unsigned long long>(g_liveLodSwitches.load()));
   return s + tail;
 }
 

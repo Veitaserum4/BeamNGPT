@@ -6,14 +6,25 @@
 #include "level/mesh.h"
 #include "level/vfs.h"
 
-// TSStatic shapes: COLLADA (.dae) geometry at its highest detail level, in
+// TSStatic shapes: COLLADA (.dae) geometry at each of its detail levels, in
 // the shape's own space (Z up, metres). CPU only.
 namespace beampt::shape {
 
-struct Shape {
-  std::vector<mesh::Surface> surfaces; // one per (object, material)
-  mesh::Bounds bounds;
+// A lower detail level: drawn where the shape's size on screen (pixels)
+// falls below the level above's size (Torque's detail sizes, the trailing
+// numbers of its mesh names).
+struct Level {
+  int size = 0;
+  std::vector<mesh::Surface> surfaces;
   uint32_t triangles = 0;
+};
+
+struct Shape {
+  std::vector<mesh::Surface> surfaces; // its highest detail: one per (object, material)
+  mesh::Bounds bounds;                 // of the highest detail
+  uint32_t triangles = 0;
+  int detailSize = 0;        // the highest detail's size (INT32_MAX: unnumbered)
+  std::vector<Level> lower;  // the lower details, largest size first
   // Diagnostics: meshes dropped as collision/lower LOD/billboards.
   uint32_t droppedCollision = 0, droppedLod = 0;
 };

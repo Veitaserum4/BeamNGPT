@@ -41,8 +41,56 @@ local function sendLevel(path)
   if dir and connect() then udp:send('L ' .. dir) end
 end
 
+-- BeamNG's own frame is dropped while the layer renders, but its textures,
+-- shadow maps and reflection cubes still sit in VRAM, and with OpenRemix in
+-- the same process that oversubscribes the GPU (passes run several times
+-- slower once Windows starts evicting). So while the layer is present the
+-- game's GPU-heavy settings drop to their lowest, at runtime only: the
+-- values the options menu saved are left alone, and are applied again
+-- whenever the settings change, so this runs after every apply.
+-- The layer owns the bridge port, so a port that cannot be bound means the
+-- layer is in the process.
+local function layerPresent()
+  if not socket then return false end
+  local probe = socket.udp()
+  if not probe then return false end
+  local ok = probe:setsockname('127.0.0.1', port)
+  probe:close()
+  return not ok
+end
+
+local reduced = {
+  ['$pref::Video::textureReductionLevel'] = 2,
+  ['$pref::Reflect::refractTexScale'] = 0.5,
+  ['$pref::Shadows::disable'] = 2,
+  ['$pref::Shadows::textureScalar'] = 0.25,
+  ['$pref::BeamNGVehicle::dynamicReflection::enabled'] = false,
+  ['$pref::BeamNGVehicle::dynamicReflection::textureSize'] = 128,
+  ['$pref::BeamNGVehicle::dynamicMirrors::enabled'] = false,
+  ['$pref::BeamNGVehicle::dynamicMirrors::textureSize'] = 128,
+  ['$pref::Water::disableTrueReflections'] = true,
+}
+
+local function reduceGameRendering()
+  if not M.reduceGame or not VariableRegistry or not layerPresent() then return end
+  local textures = false
+  local changed = {}
+  for name, value in pairs(reduced) do
+    local now = VariableRegistry.get(name)
+    if tostring(now) ~= tostring(value) then
+      VariableRegistry.set(name, value)
+      changed[#changed + 1] = name .. ' ' .. tostring(now) .. ' -> ' .. tostring(value)
+      if name == '$pref::Video::textureReductionLevel' then textures = true end
+    end
+  end
+  if #changed == 0 then return end
+  log('I', logTag, 'game rendering reduced for the BeamPT layer: ' .. table.concat(changed, ', '))
+  if textures and reloadTextures then reloadTextures() end
+end
+
 local function onExtensionLoaded()
   connect()
+  reduceGameRendering()
   -- Loaded while a level is already running (mod enabled mid-session).
   local mission = getMissionFilename and getMissionFilename() or ''
   if mission ~= '' then sendLevel(mission) end
@@ -50,6 +98,7 @@ end
 
 local function onClientPostStartMission(levelPath)
   log('I', logTag, 'level started: ' .. tostring(levelPath))
+  reduceGameRendering()
   sendLevel(levelPath)
 end
 
@@ -318,6 +367,10 @@ local function sendWeather()
 end
 
 local function onPreRender()
+  if M.reduceAt and os.clock() >= M.reduceAt then
+    M.reduceAt = nil
+    reduceGameRendering()
+  end
   if not udp or not core_camera then return end
   local ok, x, y, z = pcall(core_camera.getPositionXYZ)
   if not ok or not x then return end
@@ -359,6 +412,11 @@ M.onExtensionLoaded = onExtensionLoaded
 M.onClientPostStartMission = onClientPostStartMission
 M.onClientEndMission = onClientEndMission
 M.onPreRender = onPreRender
+-- After the options menu (or anything else) applied the settings.
+-- Deferred a second: the settings modules' own apply may run after this hook.
+M.onSettingsChanged = function() M.reduceAt = os.clock() + 1 end
+-- extensions.beampt.reduceGame = false keeps the game's settings as they are.
+M.reduceGame = true
 M.traceOrigin = 0
 M.sendNormals = false
 M.framePoses = {}

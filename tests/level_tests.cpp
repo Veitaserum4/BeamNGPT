@@ -259,6 +259,21 @@ static void installTests(const char *install) {
   int size = 0;
   CHECK(shape::detailSize("ind_bld_c300", object, size) && object == "ind_bld_c" && size == 300);
   CHECK(shape::detailSize("Colmesh-1", object, size) && size == -1);
+  {
+    // Detail levels: gridmap_v2's curved block has L500, L300 and L80; the
+    // highest is the shape itself, the others lower levels, largest first,
+    // each with fewer triangles (its edge decals drop out).
+    shape::Shape curved;
+    CHECK(shape::load(fs, "/levels/gridmap_v2/art/shapes/grid/s_gm_block_curved_32m.cdae", curved, &error));
+    CHECK(curved.detailSize == 500);
+    CHECK(curved.droppedCollision > 0); // its Colmesh, in an unnamed child node
+    CHECK(curved.lower.size() == 2);
+    if (curved.lower.size() == 2) {
+      CHECK(curved.lower[0].size == 300 && curved.lower[1].size == 80);
+      CHECK(curved.lower[0].triangles > 0 && curved.lower[0].triangles < curved.triangles);
+      CHECK(curved.lower[1].triangles > 0 && curved.lower[1].triangles <= curved.lower[0].triangles);
+    }
+  }
 
   materials::Library lib;
   lib.load(fs, {"/levels/smallgrid/"});

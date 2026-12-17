@@ -182,7 +182,12 @@ void collect(Reader &r, pugi::xml_node node, const float parent[4][4], std::vect
   for (pugi::xml_node in = node.child("instance_node"); in; in = in.next_sibling("instance_node"))
     if (pugi::xml_node target = r.byUrl(in.attribute("url").value()))
       collect(r, target, world, out, shape);
-  const std::string name = node.attribute("name") ? node.attribute("name").value() : node.attribute("id").value();
+  // An unnamed node (exporters put the geometry in one under the named
+  // object node) takes its nearest named ancestor's name: the detail size
+  // and collision naming are on that one.
+  std::string name;
+  for (pugi::xml_node n = node; n && n.name() == std::string("node") && name.empty(); n = n.parent())
+    name = n.attribute("name") ? n.attribute("name").value() : n.attribute("id").value();
   for (pugi::xml_node ig = node.child("instance_geometry"); ig; ig = ig.next_sibling("instance_geometry")) {
     Pending p;
     p.name = name;
@@ -390,60 +395,82 @@ bool parseDae(const std::string &text, Shape &out, std::string *error) {
   identity(id);
   for (pugi::xml_node n = scene.child("node"); n; n = n.next_sibling("node"))
     collect(r, n, id, pending, out);
-  // Highest detail per object: its largest detail size.
-  std::unordered_map<std::string, int> best;
-  for (const auto &p : pending) {
-    auto &b = best.try_emplace(p.object, p.size).first->second;
-    b = std::max(b, p.size);
-  }
-  std::map<std::string, mesh::Surface> bySurface;
-  for (const auto &p : pending) {
-    if (p.size != best[p.object]) {
-      ++out.droppedLod;
-      continue;
-    }
-    // Normals by the inverse transpose of the upper 3x3.
-    const auto &m = p.transform;
-    float c[3][3];
-    c[0][0] = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    c[0][1] = m[1][2] * m[2][0] - m[1][0] * m[2][2];
-    c[0][2] = m[1][0] * m[2][1] - m[1][1] * m[2][0];
-    c[1][0] = m[0][2] * m[2][1] - m[0][1] * m[2][2];
-    c[1][1] = m[0][0] * m[2][2] - m[0][2] * m[2][0];
-    c[1][2] = m[0][1] * m[2][0] - m[0][0] * m[2][1];
-    c[2][0] = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    c[2][1] = m[0][2] * m[1][0] - m[0][0] * m[1][2];
-    c[2][2] = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    // The cofactor matrix is the inverse transpose up to the determinant's scale.
-    const float det = m[0][0] * c[0][0] + m[0][1] * c[0][1] + m[0][2] * c[0][2];
-    const bool mirrored = det < 0;
-    if (mirrored)
-      for (auto &row : c)
-        for (float &v : row)
-          v = -v;
-    pugi::xml_node meshNode = p.geometry.child("mesh");
-    for (pugi::xml_node prim = meshNode.first_child(); prim; prim = prim.next_sibling()) {
-      const std::string kind = prim.name();
-      if (kind != "triangles" && kind != "polylist" && kind != "polygons")
+  // The detail levels: the shape's distinct detail sizes, largest first. At
+  // a level of size S an object draws its mesh of the largest size up to S
+  // (none when all of its sizes are larger: it is left out there, as Torque
+  // drops a mesh that has no detail at that size); unnumbered meshes draw at
+  // every level.
+  std::vector<int> sizes;
+  for (const auto &p : pending)
+    if (p.size != INT32_MAX && std::find(sizes.begin(), sizes.end(), p.size) == sizes.end())
+      sizes.push_back(p.size);
+  std::sort(sizes.rbegin(), sizes.rend());
+  if (sizes.empty())
+    sizes.push_back(INT32_MAX);
+  auto build = [&](int levelSize, Shape &target) {
+    // Per object: the largest of its sizes up to levelSize.
+    std::unordered_map<std::string, int> chosen;
+    for (const auto &p : pending) {
+      if (p.size > levelSize && p.size != INT32_MAX)
         continue;
-      const size_t before = bySurface.size();
-      (void)before;
-      std::string symbol = prim.attribute("material").value();
-      std::string material = symbol;
-      if (auto it = p.materials.find(symbol); it != p.materials.end())
-        material = it->second;
-      mesh::Surface &surf = bySurface[p.object + "\x1f" + material];
-      const size_t firstIndex = surf.indices.size();
-      primitive(r, p, prim, meshNode, c, bySurface, out);
-      // A mirrored node transform flips the winding back.
-      if (mirrored)
-        for (size_t i = firstIndex; i + 2 < surf.indices.size(); i += 3)
-          std::swap(surf.indices[i + 1], surf.indices[i + 2]);
+      auto &c = chosen.try_emplace(p.object, p.size).first->second;
+      c = std::max(c, p.size);
     }
+    std::map<std::string, mesh::Surface> bySurface;
+    for (const auto &p : pending) {
+      const auto found = chosen.find(p.object);
+      if (found == chosen.end() || p.size != found->second) {
+        ++target.droppedLod;
+        continue;
+      }
+      // Normals by the inverse transpose of the upper 3x3.
+      const auto &m = p.transform;
+      float c[3][3];
+      c[0][0] = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+      c[0][1] = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+      c[0][2] = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+      c[1][0] = m[0][2] * m[2][1] - m[0][1] * m[2][2];
+      c[1][1] = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+      c[1][2] = m[0][1] * m[2][0] - m[0][0] * m[2][1];
+      c[2][0] = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+      c[2][1] = m[0][2] * m[1][0] - m[0][0] * m[1][2];
+      c[2][2] = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+      // The cofactor matrix is the inverse transpose up to the determinant's scale.
+      const float det = m[0][0] * c[0][0] + m[0][1] * c[0][1] + m[0][2] * c[0][2];
+      const bool mirrored = det < 0;
+      if (mirrored)
+        for (auto &row : c)
+          for (float &v : row)
+            v = -v;
+      pugi::xml_node meshNode = p.geometry.child("mesh");
+      for (pugi::xml_node prim = meshNode.first_child(); prim; prim = prim.next_sibling()) {
+        const std::string kind = prim.name();
+        if (kind != "triangles" && kind != "polylist" && kind != "polygons")
+          continue;
+        std::string symbol = prim.attribute("material").value();
+        std::string material = symbol;
+        if (auto it = p.materials.find(symbol); it != p.materials.end())
+          material = it->second;
+        mesh::Surface &surf = bySurface[p.object + "\x1f" + material];
+        const size_t firstIndex = surf.indices.size();
+        primitive(r, p, prim, meshNode, c, bySurface, target);
+        // A mirrored node transform flips the winding back.
+        if (mirrored)
+          for (size_t i = firstIndex; i + 2 < surf.indices.size(); i += 3)
+            std::swap(surf.indices[i + 1], surf.indices[i + 2]);
+      }
+    }
+    for (auto &kv : bySurface)
+      if (!kv.second.indices.empty())
+        target.surfaces.push_back(std::move(kv.second));
+  };
+  build(sizes[0], out);
+  out.detailSize = sizes[0];
+  for (size_t i = 1; i < sizes.size(); ++i) {
+    Shape level;
+    build(sizes[i], level);
+    out.lower.push_back({sizes[i], std::move(level.surfaces), level.triangles});
   }
-  for (auto &kv : bySurface)
-    if (!kv.second.indices.empty())
-      out.surfaces.push_back(std::move(kv.second));
   return true;
 }
 

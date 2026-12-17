@@ -62,6 +62,8 @@ Environment switches:
 | `BEAMPT_SHORE=0` | No shore foam and no wet-ground darkening. |
 | `BEAMPT_FOAM_SCALE`, `BEAMPT_FOAM_LIFT` | Scale the foam's opacity (default 1). Set the foam's height above the still water (default 0.02 m). |
 | `BEAMPT_WET_SCALE`, `BEAMPT_WET_BAND`, `BEAMPT_WET_MAX_DEPTH` | Scale the wet darkening (default 1). Set how far up the shore the ground is wet (default 0.15 m plus the waves' height). Set how deep the darkened ground goes before it fades out (default 8 m, or the water's fog depth if that is shallower). |
+| `BEAMPT_LOD`, `BEAMPT_LOD_SCALE` | Shapes switch detail levels by on-screen size, the way the game does (its `_L500`/`_L300`/`_L80` meshes). Baked cells of small shapes switch in distance bands. `BEAMPT_LOD=0` always draws the highest detail. `BEAMPT_LOD_SCALE` scales the pixel size the switch is based on (default 1; above 1 keeps higher detail further out). |
+| (mod) `extensions.beampt.reduceGame` | While the layer runs, the mod lowers BeamNG's own texture, shadow and reflection quality at runtime, without saving it. The game's frame is dropped anyway, and its VRAM competes with OpenRemix's. Set it to `false` to keep the game's settings. |
 | `BEAMPT_TEST_LEVEL` + `BEAMPT_GAME_DIR` | Load a level in any Vulkan app (smoke test with `vkcube`). |
 
 Play in windowed or borderless mode.
