@@ -3,7 +3,7 @@
 [![Build](https://github.com/Veitaserum4/BeamNGPT/actions/workflows/build.yml/badge.svg)](https://github.com/Veitaserum4/BeamNGPT/actions/workflows/build.yml)
 
 BeamNG.drive rendered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix).
-each frame, and the game's UI is composited on top.
+
 
 What is drawn:
 
