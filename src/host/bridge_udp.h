@@ -8,7 +8,12 @@
 //   L /levels/<name>/            a level started
 //   U                            the level ended
 // Vehicles (see vehicles.h):
-//   N id model|paint|material...           material names, by material id
+//   N id model|paints|material...          material names, by material id; paints:
+//                                          the three jbeam paints, each r g b (sRGB)
+//                                          metallic roughness clearcoat clearcoatRoughness;
+//                                          a material may end @first,second: the mesh's
+//                                          texture coordinates per metre where it uses it
+//                                          (both sets), for detail normal maps
 //   P id first (start count material switches)...   primitives (switches: 1 for a
 //                                          glow mesh's, whose material changes)
 //   G id seq ...                           a mesh readback (array addresses)

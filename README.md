@@ -13,7 +13,13 @@ What is drawn:
   - water planes, blocks and rivers, with waves, shore foam and wet ground;
   - the NUMOS sky, following the game's time of day and weather.
 - **Vehicles:**
-  - their deformed meshes and paint;
+  - their deformed meshes;
+  - their materials as BeamNG composites them: every material layer, the three paints
+    spread by the colour palette map (colour, metallic, roughness), and the clear coat
+    as an OpenPBR coat;
+  - detail normal maps such as the paint's orange peel, tiled in object space at the density
+    BeamNG gives them;
+  - glass as thin, transmissive panes, opaque where the game's glass is opaque;
   - their lights: glowing lamps (the game's own material switches) and the headlight, brake,
     reverse and indicator light sources, with BeamNG's beam patterns (light cookies).
 - **The UI:** the game's CEF UI, composited over the path-traced frame.
@@ -21,9 +27,14 @@ What is drawn:
 ## Requirements
 
 - BeamNG.drive 0.40 or later, run with `-gfx vk`, in windowed or borderless mode.
-- An OpenRemix runtime with the colour/blend modulation API: upstream `main` once
-  [#119](https://github.com/OpenRenderCollective/OpenRemix/pull/119) is merged, until then that
-  PR's branch. Without it, terrain layers do not blend.
+- An OpenRemix runtime with:
+  - OpenPBR materials (`remixapi_MaterialOpenPbrEXT`, upstream `main`). Without them, cars
+    have no clear coat (`BEAMPT_OPENPBR=0` leaves it out).
+  - `remixapi_MaterialDetailNormalEXT` for the orange peel (OpenRemix branch `detail-normal`
+    until it is merged). Older runtimes ignore it.
+  - The colour/blend modulation API: upstream `main` once
+    [#119](https://github.com/OpenRenderCollective/OpenRemix/pull/119) is merged, until then that
+    PR's branch merged into `main`. Without it, terrain layers do not blend.
 - An RTX GPU with enough VRAM for the game and the path tracer in one process (12 GB works).
 
 ## Build, deploy, run
@@ -87,6 +98,10 @@ there. Settings that already exist are left alone. To update the defaults, copy
 | `BEAMPT_SKY=0` | No NUMOS sky: the level's sun light instead. |
 | `BEAMPT_LIGHT_SCALE` | Scales vehicle lights (default 1). Their brightness comes from the jbeam (candela / 5000), in the units the sun uses. |
 | `BEAMPT_LIGHT_COOKIES=0` | Vehicle spot lights without their beam patterns: plain cones. |
+| `BEAMPT_OPENPBR=0` | No OpenPBR: no clear coat, and glass is plain translucent glass. |
+| `BEAMPT_DETAIL_NORMALS=0`, `BEAMPT_DETAIL_SCALE` | No detail normal maps (the paint's orange peel); scale their strength (default 1). |
+| `BEAMPT_VEHICLE_GLASS=0` | Vehicle glass as the game's alpha-blended sheets rather than transmissive panes. |
+| `BEAMPT_VEHICLE_BAKE_SIZE` | The largest side of a vehicle material's composited maps (default 2048). |
 | `BEAMPT_VEHICLE_DEDUP=0` | Keep coincident duplicate vehicle triangles. Some parts are layered twice and z-fight when path traced. |
 | `BEAMPT_VEHICLE_EPSILON` | Vertex movement (metres) below which a vehicle surface is not updated (default 0.0001). |
 | `BEAMPT_ENGINE_NORMALS=1` | Use the engine's vehicle normals instead of recomputing them. |

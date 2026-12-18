@@ -26,6 +26,31 @@ struct Material {
   bool vertColor = false;
   bool instanceDiffuse = false; // a stage takes the vehicle's paint colour (instanceDiffuse / colour palette)
   bool version15 = false; // PBR (v1.5) rather than the legacy diffuse/specular model
+  // v1.5: Stages[0 .. activeLayers), composited as BeamNG does
+  // (defaultMat.hlsl processLayers): layer 0 is the base, each later layer
+  // lerps every property toward its own by its opacity. A colour palette map
+  // spreads the vehicle's three paints (colour, roughness, metallic, clear
+  // coat and its roughness) over the layer by its red, green and blue, its
+  // alpha the share left unpainted.
+  struct Layer {
+    std::string baseColor, normal, roughness, metallic, ao, opacity, emissive, clearCoat, clearCoatRoughness, palette;
+    float baseColorFactor[4] = {1, 1, 1, 1};
+    float roughnessFactor = -1, metallicFactor = -1; // <0: unset
+    float opacityFactor = 1;
+    float clearCoatFactor = -1, clearCoatRoughnessFactor = -1; // <0: unset
+    float normalStrength = 1;
+    float emissiveFactor[3] = {0, 0, 0};
+    bool instanceDiffuse = false;
+    // A detail normal map (car paint's orange peel): its texture coordinates
+    // times detailScale, on the mesh's second set when detailUv is 1; its
+    // offsets times detailStrength added to the layer's normal.
+    std::string detailNormal;
+    float detailScale[2] = {1, 1};
+    float detailStrength = 1;
+    int detailUv = 0;
+  };
+  std::vector<Layer> layers;
+  bool palette = false; // a layer has a colour palette map
   bool terrain = false;
   float terrainTexSize = 2; // TerrainMaterial: metres per base texture repeat
   // TerrainMaterial (v1.5): each map (base colour, normal, roughness, height)

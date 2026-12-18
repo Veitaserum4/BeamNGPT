@@ -1,4 +1,5 @@
 #include "host/bridge_udp.h"
+#include <cmath>
 #include "host/level_world.h"
 #include "host/log.h"
 #include "host/remix_host.h"
@@ -79,14 +80,34 @@ void handle(char *buf) {
       const std::string model = fields.empty() ? std::string() : fields.front();
       if (!fields.empty())
         fields.erase(fields.begin());
-      float paint[3] = {1, 1, 1};
+      // Three paints of seven numbers (r g b as the jbeam gives them, sRGB;
+      // metallic roughness clearcoat clearcoatRoughness), or one colour.
+      vehicles::Paints paints;
       if (!fields.empty()) {
-        std::sscanf(fields.front().c_str(), "%f %f %f", &paint[0], &paint[1], &paint[2]);
+        std::istringstream ps(fields.front());
+        for (auto &p : paints) {
+          float v[7] = {1, 1, 1, 1, 1, 1, 1};
+          int got = 0;
+          while (got < 7 && ps >> v[got])
+            ++got;
+          if (got < 3)
+            break;
+          for (int c = 0; c < 3; ++c)
+            p.color[c] = v[c] <= 0.04045f ? v[c] / 12.92f : std::pow((v[c] + 0.055f) / 1.055f, 2.4f);
+          if (got == 7) {
+            p.metallic = v[3];
+            p.roughness = v[4];
+            p.clearCoat = v[5];
+            p.clearCoatRoughness = v[6];
+          }
+        }
         fields.erase(fields.begin());
       }
-      log("bridge: vehicle %d (%s): %zu materials, paint %.2f %.2f %.2f", id, model.c_str(), fields.size(), paint[0],
-          paint[1], paint[2]);
-      vehicles::onNames(id, model, std::move(fields), paint);
+      log("bridge: vehicle %d (%s): %zu materials, paint %.2f %.2f %.2f (metallic %.2f, roughness %.2f, clear coat %.2f, "
+          "%.2f)",
+          id, model.c_str(), fields.size(), paints[0].color[0], paints[0].color[1], paints[0].color[2],
+          paints[0].metallic, paints[0].roughness, paints[0].clearCoat, paints[0].clearCoatRoughness);
+      vehicles::onNames(id, model, std::move(fields), paints);
       break;
     }
     case 'P': { // P id first start count material ...

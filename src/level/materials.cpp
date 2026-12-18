@@ -179,6 +179,44 @@ void Library::load(const vfs::FileSystem &fs, const std::vector<std::string> &di
         for (const auto &stage : m["Stages"].array)
           if (stage["instanceDiffuse"].asBool(false) || !stage["colorPaletteMap"].isNull())
             mat.instanceDiffuse = true;
+        if (mat.version15) {
+          const size_t active = size_t(std::clamp(int(m["activeLayers"].asNumber(1)), 1, 4));
+          for (size_t i = 0; i < active && i < m["Stages"].size(); ++i) {
+            const json::Value &st = m["Stages"][i];
+            Material::Layer l;
+            auto map = [&](std::initializer_list<const char *> keys) {
+              for (const char *k : keys)
+                if (const std::string ref = st[k].asString(); !ref.empty())
+                  return resolveTexture(fs, fileDir, ref);
+              return std::string{};
+            };
+            l.baseColor = map({"baseColorMap", "colorMap"});
+            l.normal = map({"normalMap"});
+            l.roughness = map({"roughnessMap"});
+            l.metallic = map({"metallicMap"});
+            l.ao = map({"ambientOcclusionMap"});
+            l.opacity = map({"opacityMap"});
+            l.emissive = map({"emissiveMap"});
+            l.clearCoat = map({"clearCoatMap"});
+            l.clearCoatRoughness = map({"clearCoatRoughnessMap"});
+            l.palette = map({"colorPaletteMap"});
+            floats(st["baseColorFactor"], l.baseColorFactor, 4);
+            l.opacityFactor = float(st["opacityFactor"].asNumber(1));
+            l.roughnessFactor = float(st["roughnessFactor"].asNumber(-1));
+            l.metallicFactor = float(st["metallicFactor"].asNumber(-1));
+            l.clearCoatFactor = float(st["clearCoatFactor"].asNumber(-1));
+            l.clearCoatRoughnessFactor = float(st["clearCoatRoughnessFactor"].asNumber(-1));
+            l.normalStrength = float(st["normalMapStrength"].asNumber(1));
+            floats(st["emissiveFactor"], l.emissiveFactor, 3);
+            l.instanceDiffuse = st["instanceDiffuse"].asBool(false);
+            l.detailNormal = map({"detailNormalMap"});
+            floats(st["detailScale"], l.detailScale, 2);
+            l.detailStrength = float(st["detailNormalMapStrength"].asNumber(1));
+            l.detailUv = int(st["normalDetailMapUseUV"].asNumber(0));
+            mat.palette = mat.palette || !l.palette.empty();
+            mat.layers.push_back(std::move(l));
+          }
+        }
         mat.alphaTest = m["alphaTest"].asBool(false);
         mat.alphaRef = int(m["alphaRef"].asNumber(127));
         mat.translucent = m["translucent"].asBool(false);

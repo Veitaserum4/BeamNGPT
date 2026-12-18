@@ -81,7 +81,7 @@ std::shared_ptr<materials::Library> library(const std::string &model) {
   return lib;
 }
 
-void prepare(std::shared_ptr<Job> job, int id, std::string model, std::vector<std::string> names, std::array<float, 3> paint) {
+void prepare(std::shared_ptr<Job> job, int id, std::string model, std::vector<std::string> names, Paints paints) {
   const auto t0 = std::chrono::steady_clock::now();
   auto fs = fileSystem();
   auto lib = library(model);
@@ -96,11 +96,19 @@ void prepare(std::shared_ptr<Job> job, int id, std::string model, std::vector<st
         job->queue.emplace_back(std::move(m));
       },
       "vehicles");
-  // Paint variants are per vehicle.
-  const uint64_t salt = assets::fnv(std::to_string(id) + model, 0x5041494E54ull);
+  // Paint variants are per vehicle and paint.
+  const uint64_t salt = assets::fnv(std::string_view(reinterpret_cast<const char *>(paints.data()), sizeof(paints)),
+                                    assets::fnv(std::to_string(id) + model, 0x5041494E54ull));
   std::vector<uint64_t> hashes(names.size(), 0);
   for (size_t i = 0; i < names.size(); ++i) {
-    hashes[i] = preparer.material(names[i], false, salt, paint.data());
+    // "name@first,second": the mesh's texture coordinates per metre where it uses the material.
+    std::string name = names[i];
+    float density[2] = {0, 0};
+    if (const size_t at = name.rfind('@'); at != std::string::npos) {
+      std::sscanf(name.c_str() + at + 1, "%f,%f", &density[0], &density[1]);
+      name.resize(at);
+    }
+    hashes[i] = preparer.material(name, false, salt, paints.data(), density);
     (hashes[i] ? job->found : job->missing)++;
   }
   {
@@ -117,7 +125,7 @@ void prepare(std::shared_ptr<Job> job, int id, std::string model, std::vector<st
 struct Incoming {
   std::string model;
   std::vector<std::string> materialNames;
-  float paint[3] = {1, 1, 1};
+  Paints paints;
   std::shared_ptr<Job> job;
   std::vector<Primitive> primitives;
   uint32_t vertexCount = 0, indexCount = 0;
@@ -642,18 +650,17 @@ void updateVertices(remixapi_Interface &api, Live &live, const Incoming &in) {
 
 void setInstallDir(const std::string &dir) { g_installDir = dir; }
 
-void onNames(int id, const std::string &model, std::vector<std::string> names, const float paint[3]) {
+void onNames(int id, const std::string &model, std::vector<std::string> names, const Paints &paints) {
   std::lock_guard<std::mutex> g(g_lock);
   Incoming &in = g_incoming[id];
   const bool changed = !in.job || in.model != model || in.materialNames != names ||
-                       std::memcmp(in.paint, paint, sizeof(in.paint)) != 0;
+                       std::memcmp(in.paints.data(), paints.data(), sizeof(paints)) != 0;
   in.model = model;
   in.materialNames = std::move(names);
-  std::memcpy(in.paint, paint, sizeof(in.paint));
+  in.paints = paints;
   if (changed) {
     in.job = std::make_shared<Job>();
-    std::thread(prepare, in.job, id, in.model, in.materialNames, std::array<float, 3>{paint[0], paint[1], paint[2]})
-        .detach();
+    std::thread(prepare, in.job, id, in.model, in.materialNames, paints).detach();
   }
 }
 

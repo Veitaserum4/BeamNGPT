@@ -101,6 +101,90 @@ local function colour(c)
   return 1, 1, 1
 end
 
+-- The vehicle's three paints, as BeamNG's shaders take them: colour
+-- (veh.color, colorPalette0/1: the jbeam's sRGB values) and metallic,
+-- roughness, clear coat and clear coat roughness (getMetallicPaintData).
+local function paintsText(veh)
+  local colors = {veh.color, veh.colorPalette0, veh.colorPalette1}
+  local ok, data = pcall(function() return veh:getMetallicPaintData() end)
+  if not ok or type(data) ~= 'table' then data = {} end
+  local out = {}
+  for i = 1, 3 do
+    local c, d = colors[i], data[i] or {}
+    local r, g, b = 1, 1, 1
+    if c then r, g, b = c.r or c.x or 1, c.g or c.y or 1, c.b or c.z or 1 end
+    out[i] = format('%.4f %.4f %.4f %.4f %.4f %.4f %.4f', r, g, b,
+      d.metallic or d[1] or 0.2, d.roughness or d[2] or 0.5, d.clearcoat or d[3] or 0.8, d.clearcoatRoughness or d[4] or 0)
+  end
+  return table.concat(out, ' ')
+end
+
+-- Each material's texture coordinates per metre, for both sets: the median
+-- over up to 64 triangles of each of its primitives of sqrt(area in texture
+-- coordinates / area), by material id. Empty without positions.
+local function uvDensities(mesh, st, primitives)
+  local nv = mesh.verticesCount
+  local out = {}
+  if nv == 0 or not st.indices then return out end
+  local pos = ffi.new('float[?]', nv * 3)
+  if not mesh:verticesGet(pos) then return out end
+  local uvs = {}
+  for set = 1, 2 do
+    local count = set == 1 and mesh.uv1Count or mesh.uv2Count
+    if count == nv then
+      local buf = ffi.new('float[?]', nv * 2)
+      local ok = set == 1 and mesh:uv1Get(buf) or (set == 2 and mesh:uv2Get(buf))
+      if ok then uvs[set] = buf end
+    end
+  end
+  local samples = {}
+  local idx = st.indices
+  for _, p in ipairs(primitives) do
+    local start, count, mat = p[1], p[2], p[3]
+    local tris = math.floor(count / 3)
+    if tris > 0 then
+      local list = samples[mat] or {{}, {}}
+      samples[mat] = list
+      local step = math.max(1, math.floor(tris / 64))
+      for t = 0, tris - 1, step do
+        local i0, i1, i2 = idx[start + 3 * t], idx[start + 3 * t + 1], idx[start + 3 * t + 2]
+        local ax, ay, az = pos[3 * i0], pos[3 * i0 + 1], pos[3 * i0 + 2]
+        local ex, ey, ez = pos[3 * i1] - ax, pos[3 * i1 + 1] - ay, pos[3 * i1 + 2] - az
+        local fx, fy, fz = pos[3 * i2] - ax, pos[3 * i2 + 1] - ay, pos[3 * i2 + 2] - az
+        local cx, cy, cz = ey * fz - ez * fy, ez * fx - ex * fz, ex * fy - ey * fx
+        local area = math.sqrt(cx * cx + cy * cy + cz * cz)
+        if area > 1e-9 then
+          for set = 1, 2 do
+            local uv = uvs[set]
+            if uv then
+              local u0, v0 = uv[2 * i0], uv[2 * i0 + 1]
+              local du1, dv1 = uv[2 * i1] - u0, uv[2 * i1 + 1] - v0
+              local du2, dv2 = uv[2 * i2] - u0, uv[2 * i2 + 1] - v0
+              local uvArea = math.abs(du1 * dv2 - dv1 * du2)
+              if uvArea > 1e-12 then
+                local l = list[set]
+                l[#l + 1] = math.sqrt(uvArea / area)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  for mat, list in pairs(samples) do
+    local d = {0, 0}
+    for set = 1, 2 do
+      local l = list[set]
+      if #l > 0 then
+        table.sort(l)
+        d[set] = l[math.floor(#l / 2) + 1]
+      end
+    end
+    if d[1] > 0 or d[2] > 0 then out[mat] = d end
+  end
+  return out
+end
+
 local function sendTopology(id, st, mesh, veh)
   -- material names, by material id
   local names = veh.getMaterialNames and veh:getMaterialNames() or {}
@@ -115,13 +199,6 @@ local function sendTopology(id, st, mesh, veh)
   for _, t in ipairs(triggers) do
     if type(t.mesh) == 'string' then glowMeshes[t.mesh] = true end
   end
-  -- the paint colour (instanceDiffuse materials): ColorF (r g b) or Point4F (x y z)
-  local c = veh.color
-  local paint = '1 1 1'
-  if c then
-    paint = format('%.4f %.4f %.4f', c.r or c.x or 1, c.g or c.y or 1, c.b or c.z or 1)
-  end
-  udp:send('N ' .. id .. ' ' .. (veh.getPath and veh:getPath() or '') .. '|' .. paint .. '|' .. table.concat(parts, '|'))
   local lights = {}
   local props = vdata and vdata.props
   st.lightProps = {}
@@ -148,6 +225,7 @@ local function sendTopology(id, st, mesh, veh)
   -- material switches (1: a glow mesh's). The glow meshes' primitives are
   -- read again after each readback (switchedMaterials).
   local prims = {}
+  local densityPrims = {}
   st.glowFlex = {}
   for f = 0, mesh.flexmeshesCount - 1 do
     local flex = mesh:flexmeshes(f)
@@ -161,11 +239,23 @@ local function sendTopology(id, st, mesh, veh)
       if flex:primitivesGet(arr) then
         for k = 0, n - 1 do
           prims[#prims + 1] = format('%d %d %d %d', arr[k].startIndex, arr[k].indexCount, arr[k].materialId, glow and 1 or 0)
+          densityPrims[#densityPrims + 1] = {arr[k].startIndex, arr[k].indexCount, arr[k].materialId}
         end
       end
     end
   end
   st.glowMaterials = nil
+  -- material names, each with its texture coordinates' density (units per
+  -- metre, both sets: name@first,second) for detail maps the host tiles in
+  -- object space (car paint's orange peel)
+  local density = uvDensities(mesh, st, densityPrims)
+  for i = 1, #parts do
+    local d = density[i - 1]
+    if d then parts[i] = parts[i] .. format('@%.4f,%.4f', d[1], d[2]) end
+  end
+  local paint = paintsText(veh)
+  st.paint = paint
+  udp:send('N ' .. id .. ' ' .. (veh.getPath and veh:getPath() or '') .. '|' .. paint .. '|' .. table.concat(parts, '|'))
   -- datagrams stay under 60 KB: primitives go in chunks
   local chunk = {}
   local first = true
@@ -259,6 +349,13 @@ local function readMesh(id, st, mesh, veh)
     st.slot = 0
     st.seq = 0
     sendTopology(id, st, mesh, veh)
+  else
+    -- a repaint (the vehicle config's paints): its materials again, about once a second
+    local now = os.clock()
+    if now >= (st.nextPaintCheck or 0) then
+      st.nextPaintCheck = now + 1
+      if paintsText(veh) ~= st.paint then sendTopology(id, st, mesh, veh) end
+    end
   end
   switchedMaterials(id, st, mesh)
   st.slot = 1 - st.slot

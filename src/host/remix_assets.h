@@ -22,6 +22,13 @@ namespace beampt::assets {
 
 uint64_t fnv(std::string_view s, uint64_t seed = 1469598103934665603ull);
 
+// A vehicle paint (jbeam paints[i]): its colour as linear light, and the
+// factors BeamNG multiplies a palette-painted layer's by.
+struct Paint {
+  float color[3] = {1, 1, 1};
+  float metallic = 1, roughness = 1, clearCoat = 1, clearCoatRoughness = 1;
+};
+
 struct TextureData {
   uint64_t hash = 0;
   materials::Image image;
@@ -33,6 +40,28 @@ struct MaterialData {
   uint64_t albedo = 0, normal = 0, roughness = 0, metallic = 0, emissive = 0; // texture hashes (0: none)
   bool alphaFromAlbedo = false;
   float tint[3] = {1, 1, 1}; // multiplies the albedo (vehicle paint)
+  // The material's clear coat (remixapi_MaterialOpenPbrEXT): its weight and
+  // roughness, times weightMap's red and tintMap's alpha when given.
+  struct Coat {
+    float weight = 0, roughness = 0;
+    uint64_t weightMap = 0, tintMap = 0;
+  } coat;
+  // Vehicle glass (an alpha-blended, smooth dielectric): a thin translucent
+  // pane whose opaque share (OpenPBR transmission weight, transmissionMap's
+  // red: one less the opacity) has baseColor.
+  struct Glass {
+    bool enabled = false;
+    float baseColor[3] = {0, 0, 0};
+    uint64_t transmissionMap = 0;
+  } glass;
+  // A detail normal map (remixapi_MaterialDetailNormalEXT: orange peel),
+  // tiled triplanar in object space at repeats per metre, tilting the coat's
+  // and the base's normals by strength.
+  struct Detail {
+    uint64_t map = 0;
+    float repeats = 0, strength = 0;
+  } detail;
+  bool opaque = false; // translucent with no blending (translucentBlendOp None): drawn opaque
   // remixapi_MaterialColorModulationEXT: a texture the colour is multiplied
   // by, at the mesh's coordinates through modulationTransform (rows u and v
   // of (u, v, 1)); terrain layers: the layer's colour across the terrain, its
@@ -80,7 +109,11 @@ public:
   // A material by name (terrain: a TerrainMaterial). salt distinguishes
   // variants of one material (a vehicle's paint); tint multiplies the albedo
   // of materials painted with the vehicle colour. 0 when unknown.
-  uint64_t material(const std::string &name, bool terrain, uint64_t salt = 0, const float *paint = nullptr);
+  // paints: the vehicle's three (null: not a vehicle).
+  // uvDensity: the mesh's texture coordinates per metre where it uses the
+  // material, both sets (null or 0: unknown), for detail maps.
+  uint64_t material(const std::string &name, bool terrain, uint64_t salt = 0, const Paint *paints = nullptr,
+                    const float *uvDensity = nullptr);
   // A body of water's material, its mesh coordinates in metres over
   // metresPerUv (out); medium: its look from inside.
   uint64_t water(const scene::Water &water, float &metresPerUv, WaterMedium &medium);
@@ -95,6 +128,11 @@ public:
   size_t materialCount() const { return m_materials.size(); }
 
 private:
+  // A v1.5 material's layers and paints composited into one set of maps
+  // (BeamNG's processLayers per texel). False when it has no maps to read.
+  bool composite(const materials::Material &m, const Paint *paints, MaterialData &item);
+  // The first clear-coated layer's detail normal map with a known density.
+  void detailNormal(const materials::Material &m, const float *uvDensity, MaterialData &item);
   const vfs::FileSystem &m_fs;
   const materials::Library &m_library;
   std::function<void(TextureData &&)> m_onTexture;

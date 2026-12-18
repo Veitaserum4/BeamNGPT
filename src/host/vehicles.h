@@ -1,10 +1,13 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <remix/remix_c.h>
+
+#include "host/remix_assets.h"
 
 // BeamNG vehicles in Remix. The GE Lua bridge reads each vehicle's deformed
 // mesh from the engine (GPUMesh.bng_getGPUMesh) into arrays it keeps, and
@@ -39,7 +42,9 @@ struct LitLight {
 };
 
 // Bridge thread.
-void onNames(int id, const std::string &model, std::vector<std::string> names, const float paint[3]);
+// The vehicle's three paints (jbeam paints, colours as linear light).
+using Paints = std::array<assets::Paint, 3>;
+void onNames(int id, const std::string &model, std::vector<std::string> names, const Paints &paints);
 // Where vehicle files are read from (once, before vehicles arrive).
 void setInstallDir(const std::string &dir);
 void onPrimitives(int id, bool first, const std::vector<Primitive> &primitives);
