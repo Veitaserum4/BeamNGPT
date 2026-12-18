@@ -5,6 +5,19 @@
 
 #include <remix/remix_native_ext.h>
 
+// remixapi_MaterialDetailNormalEXT (OpenRemix branch detail-normal), for
+// headers without it; runtimes without it skip the struct.
+#ifndef REMIXAPI_STRUCT_TYPE_MATERIAL_DETAIL_NORMAL_EXT
+#define REMIXAPI_STRUCT_TYPE_MATERIAL_DETAIL_NORMAL_EXT ((remixapi_StructType)0x7fff107d)
+typedef struct remixapi_MaterialDetailNormalEXT {
+  remixapi_StructType sType;
+  const void *pNext;
+  remixapi_Path texture;
+  float repeatsPerUnit;
+  float coatStrength, baseStrength;
+} remixapi_MaterialDetailNormalEXT;
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
